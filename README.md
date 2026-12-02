@@ -244,4 +244,4 @@ See [CHANGELOG.md](CHANGELOG.md) for full version history.
 
 ## License
 
-Part of the KTP project. See LICENSE for details.
+MIT - See [LICENSE](LICENSE).
