@@ -1,12 +1,12 @@
 # KTP Admin Audit Plugin
 
-**Version:** 2.7.20
+**Version:** 2.8.0
 **Author:** Nein_
-**Date:** August 2026
+**Date:** December 2026
 
 ## Overview
 
-KTP Admin Audit provides secure, menu-based admin commands (kick, ban, changemap) with full Discord audit logging. Unlike RCON-based commands, this plugin requires admins to be **connected to the server** and logs all actions for accountability.
+KTP Admin Audit provides secure, menu-based admin commands (kick, ban, changemap) with Discord audit logging. Unlike RCON-based commands, this plugin requires admins to be **connected to the server** and logs its actions for accountability. What goes to Discord and what stays in the console log only is spelled out under **Discord Notification Format** below.
 
 Designed to work with KTP ReHLDS where kick/ban console commands are blocked at the engine level, ensuring all player removals go through this audited system.
 
@@ -14,15 +14,17 @@ Designed to work with KTP ReHLDS where kick/ban console commands are blocked at 
 
 - **Menu-Based Kick/Ban** - Interactive player selection menus with pagination
 - **Menu-Based Map Change** - Map selection from `ktp_maps.ini` with 5-second countdown
-- **RCON Quit/Exit Blocking** - RCON quit/exit commands are BLOCKED; must use `.quit` in-game for accountability (v2.7.1+)
+- **RCON Quit/Exit Audit** - The engine refuses quit/exit over RCON (KTP-ReHLDS 3.22.0.931+); the plugin records each attempt so `.quit` in-game stays the accountable path
 - **Admin Flag Permissions** - Requires ADMIN_KICK (c) or ADMIN_BAN (d) flags
 - **Immunity Protection** - Players with ADMIN_IMMUNITY (a) cannot be kicked/banned
 - **Ban Duration Selection** - 1 hour, 1 day, 1 week, or permanent
+- **Optional Reason** - `.kick <reason>` / `.ban <reason>` carries the text to the log, the embed and the drop message (v2.8.0+)
 - **Timed-Ban Persistence** - Timed bans survive server restarts via `ktp_timed_bans.ini` (v2.7.16+); `.unban <steamid>` lifts one cleanly (v2.7.17+)
+- **Central Ban List** - Applies `ktp_ac_bans.ini` from the AC API (v2.7.20+); drops a listed player who is already connected, refuses an in-game `.unban` of a central ban, and never lifts an admin ban on the same id when the central entry is revoked (v2.8.0+). Console log only, no Discord embed
 - **Discord Audit Logging** - Real-time notifications to all configured audit channels
-- **RCON Audit Logging** - Logs restart commands with source IP (v2.2.0+); failed RCON auth attempts batched into per-minute Discord summaries (v2.7.16+, ReHLDS .928+)
-- **Console Command Audit** - Catches all console commands including LinuxGSM (v2.3.0+)
-- **Admin Server Commands** - `.restart` / `.quit` with ADMIN_RCON flag (v2.3.0+)
+- **RCON Audit Logging** - Every successful RCON command is logged by **name** with its source IP, never its arguments (v2.8.0+). With `sv_rcon_condebug 0` this is the only RCON record. A short list (ban/IP filters, map changes, `exec`, `alias`, password changes, quit/restart attempts) also posts an embed. Failed RCON auth attempts are batched into per-minute Discord summaries (ReHLDS .928+; working again from v2.8.0, a task-ID clash had stopped them)
+- **Console Shutdown Audit** - `quit`/`exit`/`restart`/`_restart` from the command buffer (host console, LinuxGSM's tmux input, `server_cmd`, exec'd configs) is logged and posted, except inside the nightly restart window (02:55-03:20 server local time), where it is logged only (v2.8.0+)
+- **Admin Server Commands** - `.restart` / `.quit` with ADMIN_RCON flag (v2.3.0+); during a live match they need `.restart confirm` / `.quit confirm` within 10 seconds (v2.8.0+)
 - **Match Protection** - `.changemap` blocked during active matches (requires KTPMatchHandler)
 - **HLTV Kick Support** - HLTV proxies appear in kick menu (v2.3.0+)
 - **Changelevel Countdown** - 5-second HUD countdown before map changes (v2.6.0+)
@@ -60,12 +62,12 @@ Designed to work with KTP ReHLDS where kick/ban console commands are blocked at 
 
 | Command | Permission | Description |
 |---------|------------|-------------|
-| `.kick` or `/kick` | ADMIN_KICK (c) | Open kick menu |
-| `.ban` or `/ban` | ADMIN_BAN (d) | Open ban menu |
-| `.unban <steamid>` or `/unban` | ADMIN_BAN (d) | Lift a ban — removeid + writeid + timed-ban record removal |
+| `.kick [reason]` or `/kick` | ADMIN_KICK (c) | Open kick menu; the optional reason is logged, posted and shown to the player |
+| `.ban [reason]` or `/ban` | ADMIN_BAN (d) | Open ban menu; optional reason as for kick |
+| `.unban <steamid>` or `/unban` | ADMIN_BAN (d) | Lift a ban — removeid + writeid + ban record removal. Refused for an id on the central KTP ban list |
 | `.changemap` or `/changemap` | All players | Open map selection menu (blocked during matches) |
-| `.restart` or `/restart` | ADMIN_RCON (l) | Restart server |
-| `.quit` or `/quit` | ADMIN_RCON (l) | Shutdown server |
+| `.restart` or `/restart` | ADMIN_RCON (l) | Restart server (during a live match: `.restart confirm` within 10 s) |
+| `.quit` or `/quit` | ADMIN_RCON (l) | Shutdown server (during a live match: `.quit confirm` within 10 s) |
 | `ktp_kick` | ADMIN_KICK (c) | Console command for kick menu |
 | `ktp_ban` | ADMIN_BAN (d) | Console command for ban menu |
 | `ktp_unban` | ADMIN_BAN (d) | Console command for unban |
@@ -124,11 +126,11 @@ Only maps that exist on the server (verified via `maps/<mapname>.bsp`) are shown
 
 The engine's `writeid` only saves **permanent** ban filters — a timed `banid` is gone after a server restart (the fleet restarts nightly at 03:00 ET). The plugin owns timed-ban persistence instead:
 
-- Every timed ban appends a record to `<configsdir>/ktp_timed_bans.ini`:
+- Every in-game ban appends a record to `<configsdir>/ktp_timed_bans.ini` (permanent ones since v2.8.0, with `unban_epoch` 0):
   ```
   steamid|unban_epoch|admin_steamid|target_name|admin_name
   ```
-  `unban_epoch` is a Unix timestamp (`get_systime()` + duration). The names are informational only.
+  `unban_epoch` is a Unix timestamp (`get_systime()` + duration), or 0 for a permanent ban. The names are informational only. Permanent records are not re-applied (the engine's `banned.cfg` carries those); they tell a central-list revocation that an admin banned the same id. A v2.7.x build reads an epoch-0 line as malformed and drops it from the file, which loses only that marker.
 - At boot the plugin reads the file, **drops expired entries** (rewriting the file without them, logged as `TIMED_BAN_EXPIRED`), dedups duplicate SteamIDs (latest line wins), skips malformed lines (content logged), and re-applies each remaining entry with `banid <remaining_minutes> <steamid>` — logged as `TIMED_BAN_REAPPLY sid=... remaining_min=...`.
 - No `writeid` is issued for these — re-application at every boot carries the persistence. Re-apply runs once per process (not on every map change).
 - **To lift a timed ban early: use `.unban <steamid>`** (v2.7.17+) — it runs `removeid` + `writeid` AND removes the SteamID's lines from `ktp_timed_bans.ini` in one step. A bare `removeid` alone is NOT enough: the persisted record re-applies the ban at the next restart.
@@ -140,7 +142,7 @@ On engines where `SV_Rcon` fires for **failed** auth attempts too (KTP-ReHLDS 3.
 
 - Every failure is logged locally immediately: `RCON AUTH FAIL from <ip:port> (cmd: '<name>')`. Passwords are stripped engine-side before the hook fires.
 - Discord sees **one summary embed per 60-second window**, and only when the window saw failures — per source IP: attempt count, first/last timestamp, last command name (up to 16 IPs per window, extra attempts counted in an overflow line). The relay has no queue, and brute-force storms can exceed Discord rate limits — never one embed per failure.
-- Valid RCON handling (quit/exit block, restart audit) is unchanged. On .927 engines the failure path never fires; the code is inert.
+- On .927 engines the failure path never fires; the code is inert.
 
 ### Discord Configuration (`discord.ini`)
 
@@ -188,10 +190,14 @@ Target: TargetName (STEAM_0:1:87654321)
 Duration: 1 day
 ```
 
-The plugin emits eleven audit embed types in total: Admin KICK, Admin KICK (invalid
-SteamID), Admin BAN, Admin UNBAN, Admin Map Change, Admin Server Restart, Admin Server
-Shutdown, Console Server Control, RCON Server Control, RCON Quit BLOCKED, and RCON Auth
-Failures.
+Audit embed types: Admin KICK, Admin KICK (invalid SteamID), Admin BAN, Admin UNBAN,
+Admin Map Change / Player Map Change (by whether the caller holds an admin flag), Admin
+Server Restart, Admin Server Shutdown, Console Server Control, RCON Command, RCON restart
+attempt (refused by engine), RCON Quit BLOCKED, and RCON Auth Failures.
+
+**Console log only, no embed:** every RCON command outside the short list, a refused
+`.unban` of a central ban, a held `.restart`/`.quit`, console shutdowns inside the nightly
+restart window, and every central ban list event (`AC_BANLIST_*`).
 
 ## Troubleshooting
 

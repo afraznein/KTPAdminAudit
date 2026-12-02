@@ -25,9 +25,13 @@ This will:
 Menu-based admin system with comprehensive audit logging:
 - `.kick` / `.ban` - Player management with immunity support
 - `.changemap` - Map selection from ktp_maps.ini (5-second countdown)
-- `.restart` / `.quit` - Server control commands
+- `.restart` / `.quit` - Server control commands (confirm required during a live match)
+- RCON and console shutdown audit; applies the central KTP ban list (`ktp_ac_bans.ini`)
 
-All actions logged to Discord for accountability.
+Admin actions are logged to the console log and posted to the Discord audit channels.
+Not everything posts: RCON commands outside a short list, console shutdowns inside the
+nightly restart window, and central ban list events are console-log only (README §
+Discord Notification Format).
 
 ## Dependencies
 - **KTP-ReHLDS 3.20+** - For `RH_SV_Rcon` and `RH_Host_Changelevel_f` hooks

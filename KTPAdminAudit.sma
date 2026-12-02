@@ -1,9 +1,9 @@
-/* KTP Admin Audit v2.7.20
+/* KTP Admin Audit v2.8.0
  * Menu-based admin kick/ban/changemap with full audit logging
  *
  * AUTHOR: Nein_
- * VERSION: 2.7.20
- * DATE: 2026-08-09
+ * VERSION: 2.8.0
+ * DATE: 2026-12-02
  * GITHUB: https://github.com/afraznein/KTPAdminAudit
  *
  * ========== OVERVIEW ==========
@@ -29,13 +29,16 @@
  * - ktp_discord.inc (shared Discord integration)
  *
  * ========== COMMANDS ==========
- *   .kick / /kick          - Open kick menu (requires ADMIN_KICK flag "c")
- *   .ban  / /ban           - Open ban menu (requires ADMIN_BAN flag "d")
- *   .unban <steamid>       - Lift a ban: removeid + writeid + timed-ban
- *                            record removal (requires ADMIN_BAN flag "d")
+ *   .kick [reason]         - Open kick menu (requires ADMIN_KICK flag "c")
+ *   .ban  [reason]         - Open ban menu (requires ADMIN_BAN flag "d")
+ *   .unban <steamid>       - Lift a ban: removeid + writeid + ban record
+ *                            removal (requires ADMIN_BAN flag "d"); refused
+ *                            for an id on the central KTP ban list
  *   .changemap / /changemap - Open map change menu (available to ALL players)
  *   .restart / /restart    - Restart server (requires ADMIN_RCON flag "l")
  *   .quit / /quit          - Shutdown server (requires ADMIN_RCON flag "l")
+ *                            During a live match both need "<cmd> confirm"
+ *                            within 10 seconds of the first try.
  *
  * ========== ADMIN FLAGS ==========
  *   c - ADMIN_KICK     - Required to kick players
@@ -51,11 +54,19 @@
  *   discord_channel_id_audit*
  *   discord_channel_id_admin
  *
- * Timed-ban persistence file: <configsdir>/ktp_timed_bans.ini
+ * Ban record file: <configsdir>/ktp_timed_bans.ini
  * (engine writeid only saves permanent filters; timed bans are recorded with
- * their unban epoch and re-applied at boot for the remaining time)
+ * their unban epoch and re-applied at boot for the remaining time; permanent
+ * bans are recorded with epoch 0 so the central list knows they are admin bans)
  *
  * ========== CHANGELOG ==========
+ * v2.8.0 (2026-12-02) - Audit-gap fixes and four small features: separate
+ *   task IDs (the failed-RCON summary works again), console shutdowns from the
+ *   command buffer audited, every rcon command name logged, central-list
+ *   revocations persisted and kept off admin bans, central bans drop players
+ *   already connected, optional kick/ban reasons, live-match confirm for
+ *   .restart/.quit. Full detail in CHANGELOG.md.
+ *
  * v2.7.20 (2026-08-09) - Apply the central KTP ban list the AC API renders to
  *   <configsdir>/ktp_ac_bans.ini (distributed fleet-wide). Lifts only entries
  *   it applied itself; keeps the previous list on a truncated render. Full
@@ -278,7 +289,7 @@ native ktp_drop_client(id, const reason[] = "");
 native ktp_is_match_active();
 
 #define PLUGIN_NAME    "KTP Admin Audit"
-#define PLUGIN_VERSION "2.7.20"
+#define PLUGIN_VERSION "2.8.0"
 #define PLUGIN_AUTHOR  "Nein_"
 
 // Menu action constants
@@ -305,15 +316,20 @@ new g_validPlayerCount[33]; // Count of valid players
 new const g_banDurations[] = { 60, 1440, 10080, 0 };
 new const g_banDurationNames[][] = { "1 Hour", "1 Day", "1 Week", "Permanent" };
 
-// Task ID offsets (must not collide with player IDs 1-32 or each other)
+// Task IDs: every one lives in this block so a new one cannot reuse a number.
+// remove_task() on a shared ID silently kills the other task.
 #define TASK_VERSION_BASE 5000       // Version message: id + TASK_VERSION_BASE
+#define TASK_AC_DROP_BASE 5100       // Central-ban drop on join: id + TASK_AC_DROP_BASE
 #define TASK_CHANGELEVEL 54321       // Changelevel countdown
 #define TASK_CHANGELEVEL_SAFETY 54322 // Changelevel safety fallback
 #define TASK_RESTART 54323            // Delayed server restart
 #define TASK_QUIT 54324               // Delayed server quit
 #define TASK_FLUSH_BANLIST 54325      // Deferred writeid after ban
 #define TASK_RCON_FAIL_FLUSH 54326    // Batched RCON failure summary
-#define TASK_FLUSH_BAN_RECORDS 54327  // Deferred timed-ban record append
+#define TASK_FLUSH_BAN_RECORDS 54327  // Deferred ban record append
+#define TASK_FLUSH_UNBANS 54328       // Deferred ban record removal
+#define TASK_AC_BAN_POLL 54329        // Central ban list poll
+#define TASK_AC_BAN_DROP 54330        // Drop connected players a new central ban covers
 
 // Timed-ban records are buffered and appended 0.1s later (same pattern as
 // task_flush_banlist) so the fopen/fprintf/fclose never runs on the game
@@ -327,7 +343,6 @@ new g_pendingBanLineCount = 0;
 // kept order-independent: a new ban cancels a same-sid pending unban, and a
 // new unban drops same-sid pending ban lines, so flush order can't resurrect
 // either side.
-#define TASK_FLUSH_UNBANS 54328
 new g_pendingUnbanSids[MAX_PENDING_BAN_RECORDS][44];
 new g_pendingUnbanCount = 0;
 
@@ -340,20 +355,47 @@ new Float:g_changeMapLockTime = 0.0;   // Timestamp when lock was set (for safet
 const CHANGELEVEL_COUNTDOWN_SECS = 5;   // Seconds to wait before map change
 const Float:CHANGELEVEL_LOCK_TIMEOUT = 15.0; // Safety timeout to prevent permanent lock
 
-// Debounces the ExecuteServerStringCmd audit for the _restart we issue
-// ourselves from .restart (already audited by cmd_restart)
-new bool:g_ownRestartPending = false;
+// The shutdown command we queue ourselves from .restart/.quit, already audited
+// there; the console hook skips exactly that one and clears it.
+new g_ownControlPending[16];
 
-// Timed-ban persistence — engine writeid only saves permanent filters
-// (banTime==0), so a timed banid evaporates at the nightly restart. Every
-// timed ban is recorded with its unban epoch and re-applied at boot.
+// Name of the command a successful rcon is about to run. The engine executes it
+// right after the hook, as a command-buffer (source 1) command, so the console
+// hook consumes the matching one; anything else from source 1 is console.
+new g_rconCmdPending[32];
+new Float:g_rconCmdStamp = 0.0;
+
+// The nightly LinuxGSM stop arrives as a console quit. Inside this local-time
+// window (hosts run America/New_York) it is logged but not posted.
+#define RESTART_QUIET_FROM 255   // HHMM, inclusive
+#define RESTART_QUIET_TO   320   // HHMM, exclusive
+
+// .restart/.quit during a live match need "<cmd> confirm" within this window.
+#define CONTROL_CONFIRM_SECS 10.0
+new g_confirmAction[33][16];
+new Float:g_confirmTime[33];
+
+// Reason text for .kick/.ban, captured when the menu opens.
+#define MAX_REASON_LEN 63
+new g_menuReason[33][MAX_REASON_LEN + 1];
+
+// Admin ban records — engine writeid only saves permanent filters (banTime==0),
+// so a timed banid evaporates at the nightly restart. Every in-game ban is
+// recorded: timed ones with their unban epoch (re-applied at boot), permanent
+// ones with epoch 0 (banned.cfg carries those; the record is what tells a
+// central-list revocation that an admin banned the id too).
 #define TIMED_BANS_FILE "ktp_timed_bans.ini"
-#define MAX_TIMED_BANS 64
+#define MAX_TIMED_BANS 256
+
+// In-game bans known this process, from the record file at boot plus every
+// ban since. Epoch 0 = permanent.
+new g_gameBanSid[MAX_TIMED_BANS][35];
+new g_gameBanEpoch[MAX_TIMED_BANS];
+new g_gameBanCount = 0;
 
 #define AC_BANS_FILE "ktp_ac_bans.ini"
 #define MAX_AC_BANS 256
 #define AC_BANS_POLL_SECONDS 60.0
-#define TASK_AC_BAN_POLL 54326
 
 new g_acApplied[MAX_AC_BANS][35];
 new g_acAppliedCount = 0;
@@ -469,6 +511,18 @@ public plugin_cfg()
 	if (g_pendingUnbanCount > 0)
 		task_flush_unbans();
 
+	g_rconCmdPending[0] = EOS;
+	g_ownControlPending[0] = EOS;
+
+	// Re-apply persisted admin bans once per boot (latch survives map changes).
+	// Before the central list: its banid must land last so it wins, and its
+	// revocation check needs the admin-ban record loaded.
+	if (!g_timedBansReapplied)
+	{
+		g_timedBansReapplied = true;
+		reapply_timed_bans();
+	}
+
 	// Central ban list: apply on every map (plugin_cfg runs per map in extension
 	// mode) plus a poll, so a distribution push lands within a minute rather than
 	// waiting for the next map. Cheap when unchanged — the generation header short-
@@ -476,17 +530,20 @@ public plugin_cfg()
 	refresh_ac_ban_list(false);
 	remove_task(TASK_AC_BAN_POLL);
 	set_task(AC_BANS_POLL_SECONDS, "task_ac_ban_poll", TASK_AC_BAN_POLL, _, _, "b");
-
-	// Re-apply persisted timed bans once per boot (latch survives map changes)
-	if (!g_timedBansReapplied)
-	{
-		g_timedBansReapplied = true;
-		reapply_timed_bans();
-	}
 }
 
 public client_putinserver(id)
 {
+	// A player who stayed connected across a map change, or whose ban landed
+	// while they were loading, never meets the engine's connect-time filter.
+	if (!is_user_bot(id) && !is_user_hltv(id))
+	{
+		new auth[35];
+		get_user_authid(id, auth, charsmax(auth));
+		if (ac_is_applied(auth))
+			set_task(0.5, "task_ac_drop_player", id + TASK_AC_DROP_BASE);
+	}
+
 	// Announce to admins with a delay
 	if (!is_user_bot(id) && !is_user_hltv(id))
 	{
@@ -514,7 +571,10 @@ public client_disconnected(id)
 	g_menuTargetAuth[id][0] = EOS;
 	g_menuPage[id] = 0;
 	g_validPlayerCount[id] = 0;
+	g_menuReason[id][0] = EOS;
+	g_confirmAction[id][0] = EOS;
 	remove_task(id + TASK_VERSION_BASE);
+	remove_task(id + TASK_AC_DROP_BASE);
 
 	// Cancel any admin mid-kick/ban-flow on this target — the slot can be
 	// recycled before they finish. The auth TOCTOU guard would catch the swap
@@ -559,6 +619,8 @@ public cmd_kick(id)
 		return PLUGIN_HANDLED;
 	}
 
+	capture_reason(id);
+
 	// Show player selection menu — clear any stale target so the disconnect
 	// sweep only matches a real selection from THIS flow
 	g_menuAction[id] = ACTION_KICK;
@@ -591,6 +653,8 @@ public cmd_ban(id)
 		return PLUGIN_HANDLED;
 	}
 
+	capture_reason(id);
+
 	// Show player selection menu — clear any stale target so the disconnect
 	// sweep only matches a real selection from THIS flow
 	g_menuAction[id] = ACTION_BAN;
@@ -611,6 +675,16 @@ public cmd_ban(id)
 
 // STEAM_X:Y:Z — X and Y single digits, Z one or more digits. Deliberately
 // strict: exotic shapes can be removeid'd from the console by hand.
+stock bool:is_all_digits(const s[])
+{
+	if (!s[0]) return false;
+	for (new i = 0; s[i]; i++)
+	{
+		if (!isdigit(s[i])) return false;
+	}
+	return true;
+}
+
 stock bool:is_valid_steamid_shape(const sid[])
 {
 	if (!equal(sid, "STEAM_", 6)) return false;
@@ -624,6 +698,45 @@ stock bool:is_valid_steamid_shape(const sid[])
 	return true;
 }
 
+// Text after the command word. The say path arrives as ".cmd text" (the
+// command token is stripped here); the console path arrives as bare text.
+read_command_args(out[], len)
+{
+	read_args(out, len);
+	remove_quotes(out);
+	trim(out);
+
+	if (out[0] == '.' || out[0] == '/')
+	{
+		new pos = contain(out, " ");
+		if (pos == -1)
+			out[0] = EOS;
+		else
+		{
+			new stripped[128];
+			copy(stripped, charsmax(stripped), out[pos + 1]);
+			copy(out, len, stripped);
+			trim(out);
+		}
+	}
+}
+
+// Optional free-text reason for .kick/.ban. It reaches log, embed and the
+// drop message, never server_cmd; control characters are blanked so it stays
+// on one line.
+capture_reason(id)
+{
+	new text[128];
+	read_command_args(text, charsmax(text));
+	for (new i = 0; text[i]; i++)
+	{
+		if (text[i] < ' ')
+			text[i] = ' ';
+	}
+	trim(text);
+	copy(g_menuReason[id], charsmax(g_menuReason[]), text);
+}
+
 public cmd_unban(id)
 {
 	if (!(get_user_flags(id) & ADMIN_BAN))
@@ -634,25 +747,7 @@ public cmd_unban(id)
 	}
 
 	new args[96];
-	read_args(args, charsmax(args));
-	remove_quotes(args);
-	trim(args);
-
-	// say-path arrives as ".unban STEAM_..." — strip the command token;
-	// the ktp_unban console path arrives as bare args.
-	if (args[0] == '.' || args[0] == '/')
-	{
-		new pos = contain(args, " ");
-		if (pos == -1)
-			args[0] = EOS;
-		else
-		{
-			new stripped[96];
-			copy(stripped, charsmax(stripped), args[pos + 1]);
-			copy(args, charsmax(args), stripped);
-			trim(args);
-		}
-	}
+	read_command_args(args, charsmax(args));
 
 	// Strict STEAM_X:Y:Z shape — nothing else may reach server_cmd. The
 	// command buffer splits on ';' outside quotes, so a loose prefix check
@@ -669,6 +764,15 @@ public cmd_unban(id)
 	get_user_name(id, adminName, charsmax(adminName));
 	get_user_authid(id, adminAuth, charsmax(adminAuth));
 
+	// The central list wins: lifting its ban here would only hold on this one
+	// instance, and the refresh would never put it back.
+	if (ac_is_applied(args))
+	{
+		client_print(id, print_chat, "[KTP] %s is on the central KTP ban list - lift it in the AC admin tools.", args);
+		log_amx("[KTP] UNBAN REFUSED (central ban list) target=%s admin='%s' admin_steamid=%s", args, adminName, adminAuth);
+		return PLUGIN_HANDLED;
+	}
+
 	// In-memory filter now; writeid (persists the removal of permanent
 	// filters) rides the same deferred task the ban path uses — engine ban
 	// files are disk I/O too. The timed-ban file line goes via the deferred
@@ -678,6 +782,7 @@ public cmd_unban(id)
 	remove_task(TASK_FLUSH_BANLIST);
 	set_task(0.1, "task_flush_banlist", TASK_FLUSH_BANLIST);
 	queue_timed_ban_removal(args);
+	game_ban_untrack(args);
 
 	client_print(id, print_chat, "[KTP] Unbanned %s (filter removed; persisted-record removal queued).", args);
 	log_amx("[KTP] UNBAN target=%s admin='%s' admin_steamid=%s", args, adminName, adminAuth);
@@ -746,10 +851,10 @@ public task_flush_unbans()
 	// AMX stack, touched only on unban.
 	static keptLines[MAX_TIMED_BANS][192];
 	new keptCount = 0, removedCount = 0;
+	new bool:hitCap = false;
 	new line[192];
-	while (!feof(file) && keptCount < MAX_TIMED_BANS)
+	while (fgets(file, line, charsmax(line)))
 	{
-		fgets(file, line, charsmax(line));
 		trim(line);
 		if (!line[0])
 			continue;
@@ -770,10 +875,14 @@ public task_flush_unbans()
 			removedCount++;
 			continue;
 		}
+		if (keptCount >= MAX_TIMED_BANS)
+		{
+			hitCap = true;
+			continue;   // keep reading: a match further down must still count
+		}
 		copy(keptLines[keptCount], charsmax(keptLines[]), line);
 		keptCount++;
 	}
-	new bool:hitCap = (keptCount >= MAX_TIMED_BANS && !feof(file));
 	fclose(file);
 
 	if (removedCount == 0)
@@ -1083,23 +1192,32 @@ execute_kick(admin_id, target_id)
 	get_user_ip(admin_id, adminIP, charsmax(adminIP), 1);
 	get_user_ip(target_id, targetIP, charsmax(targetIP), 1);
 
+	new reason[MAX_REASON_LEN + 1];
+	copy(reason, charsmax(reason), g_menuReason[admin_id]);
+
 	// Log to server
-	log_amx("[KTP] KICK: Admin '%s' <%s> (%s) kicked '%s' <%s> (%s)",
+	log_amx("[KTP] KICK: Admin '%s' <%s> (%s) kicked '%s' <%s> (%s) reason='%s'",
 		adminName, adminAuth, adminIP,
-		targetName, targetAuth, targetIP);
+		targetName, targetAuth, targetIP, reason);
 
 	// Send to Discord audit channels
-	new description[256];
+	new description[384];
 	formatex(description, charsmax(description),
-		"**Admin:** %s (`%s`)^n**Target:** %s (`%s`)",
-		adminName, adminAuth, targetName, targetAuth);
+		"**Admin:** %s (`%s`)^n**Target:** %s (`%s`)%s%s",
+		adminName, adminAuth, targetName, targetAuth,
+		reason[0] ? "^n**Reason:** " : "", reason);
 	ktp_discord_send_embed_audit("<:KTP:1002382703020212245> Admin KICK", description, KTP_DISCORD_COLOR_ORANGE);
 
 	// Notify players
 	client_print(0, print_chat, "[KTP] %s was kicked by admin %s.", targetName, adminName);
 
 	// Execute the kick using ReHLDS DropClient API (bypasses blocked kick command)
-	ktp_drop_client(target_id, "Kicked by admin");
+	new dropMsg[128];
+	if (reason[0])
+		formatex(dropMsg, charsmax(dropMsg), "Kicked by admin: %s", reason);
+	else
+		copy(dropMsg, charsmax(dropMsg), "Kicked by admin");
+	ktp_drop_client(target_id, dropMsg);
 
 	g_menuAction[admin_id] = ACTION_NONE;
 }
@@ -1182,20 +1300,24 @@ execute_ban(admin_id, target_id, duration)
 		formatex(durationStr, charsmax(durationStr), "%d week%s", weeks, weeks == 1 ? "" : "s");
 	}
 
+	new reason[MAX_REASON_LEN + 1];
+	copy(reason, charsmax(reason), g_menuReason[admin_id]);
+
 	// Check SteamID validity before logging/notifying — determines ban vs kick-only
 	new bool:invalidSteamId = (equal(targetAuth, "STEAM_ID_PENDING") || equal(targetAuth, "STEAM_ID_LAN") || equal(targetAuth, "BOT") || !targetAuth[0]);
 
 	if (invalidSteamId)
 	{
 		// Kick-only path — ban cannot be persisted with this SteamID
-		log_amx("[KTP] KICK (invalid SteamID): Admin '%s' <%s> (%s) kicked '%s' <%s> (%s) — ban not persistent",
+		log_amx("[KTP] KICK (invalid SteamID): Admin '%s' <%s> (%s) kicked '%s' <%s> (%s) reason='%s' — ban not persistent",
 			adminName, adminAuth, adminIP,
-			targetName, targetAuth, targetIP);
+			targetName, targetAuth, targetIP, reason);
 
-		new description[256];
+		new description[384];
 		formatex(description, charsmax(description),
-			"**Admin:** %s (`%s`)^n**Target:** %s (`%s`)^n**Note:** Invalid SteamID — kick only, ban not persistent",
-			adminName, adminAuth, targetName, targetAuth);
+			"**Admin:** %s (`%s`)^n**Target:** %s (`%s`)%s%s^n**Note:** Invalid SteamID — kick only, ban not persistent",
+			adminName, adminAuth, targetName, targetAuth,
+			reason[0] ? "^n**Reason:** " : "", reason);
 		ktp_discord_send_embed_audit("<:KTP:1002382703020212245> Admin KICK (invalid SteamID)", description, KTP_DISCORD_COLOR_ORANGE);
 
 		client_print(0, print_chat, "[KTP] %s was kicked by admin %s (ban failed: invalid SteamID).", targetName, adminName);
@@ -1204,15 +1326,16 @@ execute_ban(admin_id, target_id, duration)
 	else
 	{
 		// Normal ban path — SteamID is valid and persistent
-		log_amx("[KTP] BAN: Admin '%s' <%s> (%s) banned '%s' <%s> (%s) for %s",
+		log_amx("[KTP] BAN: Admin '%s' <%s> (%s) banned '%s' <%s> (%s) for %s reason='%s'",
 			adminName, adminAuth, adminIP,
 			targetName, targetAuth, targetIP,
-			durationStr);
+			durationStr, reason);
 
-		new description[256];
+		new description[384];
 		formatex(description, charsmax(description),
-			"**Admin:** %s (`%s`)^n**Target:** %s (`%s`)^n**Duration:** %s",
-			adminName, adminAuth, targetName, targetAuth, durationStr);
+			"**Admin:** %s (`%s`)^n**Target:** %s (`%s`)^n**Duration:** %s%s%s",
+			adminName, adminAuth, targetName, targetAuth, durationStr,
+			reason[0] ? "^n**Reason:** " : "", reason);
 		ktp_discord_send_embed_audit("<:KTP:1002382703020212245> Admin BAN", description, KTP_DISCORD_COLOR_RED);
 
 		client_print(0, print_chat, "[KTP] %s was banned by admin %s (%s).", targetName, adminName, durationStr);
@@ -1225,19 +1348,22 @@ execute_ban(admin_id, target_id, duration)
 		remove_task(TASK_FLUSH_BANLIST);
 		set_task(0.1, "task_flush_banlist", TASK_FLUSH_BANLIST);
 
-		// writeid only persists permanent filters — record timed bans so boot
-		// can re-apply the remainder
-		if (duration > 0)
-			record_timed_ban(targetAuth, targetName, adminAuth, adminName, duration);
+		// writeid only persists permanent filters — timed bans are re-applied
+		// from this record at boot; permanent ones are recorded too so a
+		// central-list revocation knows an admin banned the id.
+		record_timed_ban(targetAuth, targetName, adminAuth, adminName, duration);
+		game_ban_track(targetAuth, duration > 0 ? get_systime() + duration * 60 : 0);
 	}
 
 	// Drop the client using ReHLDS DropClient API (bypasses blocked kick command)
 	// A kick-only drop must never claim a ban duration
-	new banReason[64];
+	new banReason[128];
 	if (invalidSteamId)
 		copy(banReason, charsmax(banReason), "Kicked by admin");
 	else
 		formatex(banReason, charsmax(banReason), "Banned by admin (%s)", durationStr);
+	if (reason[0])
+		format(banReason, charsmax(banReason), "%s: %s", banReason, reason);
 	ktp_drop_client(target_id, banReason);
 
 	g_menuAction[admin_id] = ACTION_NONE;
@@ -1254,7 +1380,9 @@ public task_flush_banlist()
 // Timed-Ban Persistence
 // The engine's SV_WriteId_f writes only permanent filters (banTime==0), so a
 // timed banid silently dies at the nightly restart. We own persistence: every
-// timed ban appends a record here; boot re-applies the remaining minutes.
+// in-game ban appends a record here; boot re-applies the remaining minutes of
+// timed ones. Permanent bans are recorded with epoch 0 and not re-applied
+// (banned.cfg holds them); the record marks them as admin bans.
 // Record format (one per line, names last so a '|' in a name can't corrupt
 // the load-bearing fields):
 //   steamid|unban_epoch|admin_steamid|target_name|admin_name
@@ -1265,6 +1393,43 @@ get_timed_bans_path(path[], len)
 	new configsDir[128];
 	get_configsdir(configsDir, charsmax(configsDir));
 	formatex(path, len, "%s/%s", configsDir, TIMED_BANS_FILE);
+}
+
+game_ban_find(const sid[])
+{
+	for (new i = 0; i < g_gameBanCount; i++)
+		if (equal(g_gameBanSid[i], sid))
+			return i;
+	return -1;
+}
+
+game_ban_track(const sid[], epoch)
+{
+	new idx = game_ban_find(sid);
+	if (idx == -1)
+	{
+		if (g_gameBanCount >= MAX_TIMED_BANS)
+		{
+			log_amx("[KTP] WARNING: admin-ban table full - %s not tracked; a central-list revocation could lift it", sid);
+			return;
+		}
+		idx = g_gameBanCount++;
+		copy(g_gameBanSid[idx], charsmax(g_gameBanSid[]), sid);
+	}
+	g_gameBanEpoch[idx] = epoch;
+}
+
+game_ban_untrack(const sid[])
+{
+	new idx = game_ban_find(sid);
+	if (idx == -1)
+		return;
+	g_gameBanCount--;
+	if (idx != g_gameBanCount)
+	{
+		copy(g_gameBanSid[idx], charsmax(g_gameBanSid[]), g_gameBanSid[g_gameBanCount]);
+		g_gameBanEpoch[idx] = g_gameBanEpoch[g_gameBanCount];
+	}
 }
 
 record_timed_ban(const targetAuth[], const targetName[], const adminAuth[], const adminName[], durationMin)
@@ -1290,7 +1455,7 @@ record_timed_ban(const targetAuth[], const targetName[], const adminAuth[], cons
 
 	formatex(g_pendingBanLines[g_pendingBanLineCount], charsmax(g_pendingBanLines[]),
 		"%s|%d|%s|%s|%s",
-		targetAuth, get_systime() + durationMin * 60, adminAuth, targetName, adminName);
+		targetAuth, durationMin > 0 ? get_systime() + durationMin * 60 : 0, adminAuth, targetName, adminName);
 	g_pendingBanLineCount++;
 
 	remove_task(TASK_FLUSH_BAN_RECORDS);
@@ -1354,14 +1519,14 @@ reapply_timed_bans()
 			copy(sid, min(pipe1, charsmax(sid)), line);
 			new epochStart = pipe1 + 1;
 			new pipe2 = contain(line[epochStart], "|");
+			new epochStr[16];
 			if (pipe2 > 0)
-			{
-				new epochStr[16];
 				copy(epochStr, min(pipe2, charsmax(epochStr)), line[epochStart]);
+			// epoch 0 is a permanent ban, so a missing or non-numeric field must
+			// not read as one. The sid reaches server_cmd: strict shape only.
+			ok = (is_all_digits(epochStr) && is_valid_steamid_shape(sid));
+			if (ok)
 				epoch = str_to_num(epochStr);
-			}
-			// only persistent Steam IDs are ever recorded
-			ok = (epoch > 0 && equal(sid, "STEAM_", 6));
 		}
 		if (!ok)
 		{
@@ -1401,6 +1566,12 @@ reapply_timed_bans()
 	static bool:keep[MAX_TIMED_BANS];
 	for (new i = 0; i < count; i++)
 	{
+		if (epochs[i] == 0)
+		{
+			keep[i] = true;
+			game_ban_track(sids[i], 0);
+			continue;
+		}
 		new remaining = epochs[i] - now;
 		if (remaining <= 0)
 		{
@@ -1413,10 +1584,12 @@ reapply_timed_bans()
 		new remainingMin = (remaining + 59) / 60; // round up — never under-ban
 		server_cmd("banid %d %s", remainingMin, sids[i]);
 		log_amx("[KTP] TIMED_BAN_REAPPLY sid=%s remaining_min=%d", sids[i], remainingMin);
+		game_ban_track(sids[i], epochs[i]);
 		applied++;
 	}
 	// No server_exec() — the buffered banids flush on the next engine frame,
-	// long before any client can finish connecting at boot.
+	// long before any client can finish connecting at boot. The central list
+	// queues behind them, so it lands last.
 
 	// Rewrite without expired/duplicate/malformed lines. In-place "w" rewrite:
 	// a crash between truncate and fclose loses the file — accepted (boot-only,
@@ -1459,6 +1632,59 @@ log_failed_attempt(id, const action[])
 // RCON Audit Logging (KTP-ReHLDS hook)
 // ===========================================================================
 
+// First token of an rcon command (the engine's own tokenizer strips one pair of
+// quotes) and the text after it.
+rcon_split(const command[], name[], nameLen, args[], argsLen)
+{
+	new buf[192];
+	copy(buf, charsmax(buf), command);
+	trim(buf);
+
+	new start = 0, stop = 0, len = strlen(buf);
+	if (buf[0] == '"')
+	{
+		start = 1;
+		stop = contain(buf[1], "^"");
+		stop = (stop == -1) ? len : stop + 1;
+	}
+	else
+	{
+		stop = contain(buf, " ");
+		if (stop == -1)
+			stop = len;
+	}
+
+	copy(name, min(stop - start, nameLen), buf[start]);
+	if (stop < len)
+		copy(args, argsLen, buf[stop + 1]);
+	else
+		args[0] = EOS;
+	trim(args);
+}
+
+// Commands that change who can play, the map, or the server's passwords, plus
+// the two that run other commands. Everything else is logged only.
+bool:rcon_is_listed(const name[])
+{
+	return (equali(name, "banid") || equali(name, "removeid")
+		|| equali(name, "addip") || equali(name, "removeip")
+		|| equali(name, "changelevel") || equali(name, "map")
+		|| equali(name, "exec") || equali(name, "alias")
+		|| equali(name, "sv_password") || equali(name, "rcon_password"));
+}
+
+// Whose arguments may be shown. Never a password setter or alias (its body can
+// hold one), and never args that mention a password whatever the command.
+bool:rcon_args_showable(const name[], const args[])
+{
+	if (containi(args, "password") != -1)
+		return false;
+	return (equali(name, "banid") || equali(name, "removeid")
+		|| equali(name, "addip") || equali(name, "removeip")
+		|| equali(name, "changelevel") || equali(name, "map")
+		|| equali(name, "exec"));
+}
+
 public hook_SV_Rcon(const command[], const from_ip[], bool:is_valid)
 {
 	// Failed auth (fires on .928+ engines): consume with batching — one
@@ -1469,43 +1695,48 @@ public hook_SV_Rcon(const command[], const from_ip[], bool:is_valid)
 		return HC_CONTINUE;
 	}
 
-	// Check for server control commands that we want to audit/block
-	new cmd[32];
-	copy(cmd, charsmax(cmd), command);
-	trim(cmd);
+	new name[32], args[160];
+	rcon_split(command, name, charsmax(name), args, charsmax(args));
 
-	// Extract first word (the actual command)
-	new space = contain(cmd, " ");
-	if (space != -1)
-		cmd[space] = 0;
+	// The engine runs this command right after the hook, from the command
+	// buffer; the console audit consumes it there instead of reporting it.
+	copy(g_rconCmdPending, charsmax(g_rconCmdPending), name);
+	g_rconCmdStamp = get_gametime();
 
-	// BLOCK quit/exit commands via RCON - force use of .quit menu for accountability
-	// These commands execute immediately and kill the server before Discord logging can complete
-	if (equal(cmd, "quit") || equal(cmd, "exit"))
+	// With sv_rcon_condebug 0 this line is the only rcon record. Name only:
+	// the arguments can carry a password.
+	log_amx("[KTP] RCON: %s from %s", name[0] ? name : "(empty)", from_ip);
+
+	new description[256];
+
+	// The engine refuses quit/exit over rcon; record the attempt.
+	if (equali(name, "quit") || equali(name, "exit"))
 	{
-		// Log the blocked attempt
-		log_amx("[KTP] BLOCKED RCON quit/exit from %s - use .quit command in-game", from_ip);
-
-		// Send alert to Discord (this will complete since we're blocking the quit)
-		new description[256];
 		formatex(description, charsmax(description),
 			"**Blocked Command:** `%s`^n**Source IP:** %s^n^n*RCON quit/exit is disabled. Use `.quit` in-game.*",
-			command, from_ip);
+			name, from_ip);
 		ktp_discord_send_embed_audit("<:KTP:1002382703020212245> RCON Quit BLOCKED", description, KTP_DISCORD_COLOR_RED);
-
-		return HC_SUPERCEDE;  // Block the command
+		return HC_CONTINUE;
 	}
 
-	// Log restart commands (these don't kill server immediately)
-	if (equal(cmd, "restart") || equal(cmd, "_restart"))
+	if (equali(name, "restart") || equali(name, "_restart"))
 	{
-		log_amx("[KTP] RCON: '%s' from %s", command, from_ip);
-
-		new description[256];
 		formatex(description, charsmax(description),
 			"**Command:** `%s`^n**Source IP:** %s",
-			command, from_ip);
-		ktp_discord_send_embed_audit("<:KTP:1002382703020212245> RCON Server Control", description, KTP_DISCORD_COLOR_ORANGE);
+			name, from_ip);
+		ktp_discord_send_embed_audit("<:KTP:1002382703020212245> RCON restart attempt (refused by engine)", description, KTP_DISCORD_COLOR_ORANGE);
+		return HC_CONTINUE;
+	}
+
+	if (rcon_is_listed(name))
+	{
+		if (args[0] && rcon_args_showable(name, args))
+			formatex(description, charsmax(description),
+				"**Command:** `%s %s`^n**Source IP:** %s", name, args, from_ip);
+		else
+			formatex(description, charsmax(description),
+				"**Command:** `%s`%s^n**Source IP:** %s", name, args[0] ? " (arguments not shown)" : "", from_ip);
+		ktp_discord_send_embed_audit("<:KTP:1002382703020212245> RCON Command", description, KTP_DISCORD_COLOR_ORANGE);
 	}
 
 	return HC_CONTINUE;
@@ -1602,58 +1833,106 @@ public task_flush_rcon_failures()
 }
 
 // ===========================================================================
-// Console Command Audit Hook (catches LinuxGSM quit/restart via tmux)
+// Console Command Audit Hook (host console, LinuxGSM's tmux input, server_cmd)
 // ===========================================================================
+
+bool:in_restart_quiet_window()
+{
+	new hhmm[8];
+	get_time("%H%M", hhmm, charsmax(hhmm));
+	new t = str_to_num(hhmm);
+	return (t >= RESTART_QUIET_FROM && t < RESTART_QUIET_TO);
+}
 
 public hook_ExecuteServerStringCmd(const cmd[], source, id)
 {
-	// source values from KTP-ReHLDS: 0 = Console (stdin/tmux), 1 = RCON, 2 = Redirect
-	// Extract first word (the actual command)
-	new command[32];
-	copy(command, charsmax(command), cmd);
-	trim(command);
+	// cmd is the command name alone. Source 0 is a client string command, which
+	// never runs a shutdown; 1 is the command buffer: host console, LinuxGSM,
+	// server_cmd, exec'd configs, and the command a successful rcon runs.
+	if (source == 0)
+		return HC_CONTINUE;
 
-	new space = contain(command, " ");
-	if (space != -1)
-		command[space] = 0;
+	if (source == 1 && g_rconCmdPending[0])
+	{
+		new bool:fromRcon = (equali(cmd, g_rconCmdPending) && get_gametime() == g_rconCmdStamp);
+		g_rconCmdPending[0] = EOS;
+		if (fromRcon)
+			return HC_CONTINUE;   // already audited by hook_SV_Rcon
+	}
 
-	// Skip RCON source (1) - already caught by RH_SV_Rcon hook
+	if (!(equali(cmd, "quit") || equali(cmd, "exit") || equali(cmd, "restart") || equali(cmd, "_restart")))
+		return HC_CONTINUE;
+
+	// Our own .restart/.quit, already audited there
+	if (g_ownControlPending[0] && equali(cmd, g_ownControlPending))
+	{
+		g_ownControlPending[0] = EOS;
+		return HC_CONTINUE;
+	}
+
+	new sourceStr[32];
 	if (source == 1)
-		return HC_CONTINUE;
+		copy(sourceStr, charsmax(sourceStr), "Console / command buffer");
+	else
+		formatex(sourceStr, charsmax(sourceStr), "Unknown (%d)", source);
 
-	// Skip only OUR OWN _restart (already audited by cmd_restart); any other
-	// console _restart is a server control command like the rest
-	if (equal(command, "_restart") && g_ownRestartPending)
+	if (in_restart_quiet_window())
 	{
-		g_ownRestartPending = false;
+		log_amx("[KTP] CONSOLE: '%s' (source: %s, nightly restart window - not posted)", cmd, sourceStr);
 		return HC_CONTINUE;
 	}
 
-	// Log quit/exit/restart commands to Discord (LinuxGSM console commands)
-	if (equal(command, "quit") || equal(command, "exit") || equal(command, "restart") || equal(command, "_restart"))
-	{
-		// Determine source description
-		new sourceStr[32];
-		switch (source)
-		{
-			case 0: copy(sourceStr, charsmax(sourceStr), "Console");
-			// case 1 (RCON) is filtered at early return above — caught by RH_SV_Rcon hook
-			case 2: copy(sourceStr, charsmax(sourceStr), "Redirect");
-			default: formatex(sourceStr, charsmax(sourceStr), "Unknown (%d)", source);
-		}
+	log_amx("[KTP] CONSOLE: '%s' (source: %s)", cmd, sourceStr);
 
-		// Log to server
-		log_amx("[KTP] CONSOLE: '%s' (source: %s)", cmd, sourceStr);
-
-		// Send to Discord audit channels
-		new description[256];
-		formatex(description, charsmax(description),
-			"**Command:** `%s`^n**Source:** %s",
-			cmd, sourceStr);
-		ktp_discord_send_embed_audit("<:KTP:1002382703020212245> Console Server Control", description, KTP_DISCORD_COLOR_ORANGE);
-	}
+	new description[256];
+	formatex(description, charsmax(description),
+		"**Command:** `%s`^n**Source:** %s",
+		cmd, sourceStr);
+	ktp_discord_send_embed_audit("<:KTP:1002382703020212245> Console Server Control", description, KTP_DISCORD_COLOR_ORANGE);
 
 	return HC_CONTINUE;
+}
+
+// ===========================================================================
+// Live-match guard for .restart / .quit
+// ===========================================================================
+
+#define CONTROL_HOLD 0
+#define CONTROL_GO 1
+#define CONTROL_GO_LIVE 2   // confirmed during a live match
+
+// During a live match the first call arms a prompt; "<cmd> confirm" from the
+// same player inside the window goes ahead. gametime restarts per map, so a
+// negative age is an expired prompt.
+control_gate(id, const action[])
+{
+	if (!ktp_is_match_active())
+	{
+		g_confirmAction[id][0] = EOS;
+		return CONTROL_GO;
+	}
+
+	new args[32];
+	read_command_args(args, charsmax(args));
+
+	new Float:age = get_gametime() - g_confirmTime[id];
+	if (equali(args, "confirm") && equal(g_confirmAction[id], action)
+		&& age >= 0.0 && age <= CONTROL_CONFIRM_SECS)
+	{
+		g_confirmAction[id][0] = EOS;
+		return CONTROL_GO_LIVE;
+	}
+
+	copy(g_confirmAction[id], charsmax(g_confirmAction[]), action);
+	g_confirmTime[id] = get_gametime();
+	client_print(id, print_chat, "[KTP] A match is live. Type .%s confirm within %d seconds to go ahead.",
+		action, floatround(CONTROL_CONFIRM_SECS));
+
+	new name[32], auth[35];
+	get_user_name(id, name, charsmax(name));
+	get_user_authid(id, auth, charsmax(auth));
+	log_amx("[KTP] %s HELD (match live, awaiting confirm): '%s' <%s>", action, name, auth);
+	return CONTROL_HOLD;
 }
 
 // ===========================================================================
@@ -1670,18 +1949,26 @@ public cmd_restart(id)
 		return PLUGIN_HANDLED;
 	}
 
+	new gate = control_gate(id, "restart");
+	if (gate == CONTROL_HOLD)
+		return PLUGIN_HANDLED;
+
 	new adminName[32], adminAuth[35];
 	get_user_name(id, adminName, charsmax(adminName));
 	get_user_authid(id, adminAuth, charsmax(adminAuth));
 
+	new liveNote[48];
+	if (gate == CONTROL_GO_LIVE)
+		copy(liveNote, charsmax(liveNote), " during a live match (confirmed)");
+
 	// Log to server
-	log_amx("[KTP] RESTART: Admin '%s' <%s> initiated server restart", adminName, adminAuth);
+	log_amx("[KTP] RESTART: Admin '%s' <%s> initiated server restart%s", adminName, adminAuth, liveNote);
 
 	// Send to Discord audit channels
 	new description[256];
 	formatex(description, charsmax(description),
-		"**Admin:** %s (`%s`)^n**Action:** Server Restart",
-		adminName, adminAuth);
+		"**Admin:** %s (`%s`)^n**Action:** Server Restart%s",
+		adminName, adminAuth, liveNote);
 	ktp_discord_send_embed_audit("<:KTP:1002382703020212245> Admin Server Restart", description, KTP_DISCORD_COLOR_ORANGE);
 
 	// Notify players
@@ -1695,12 +1982,12 @@ public cmd_restart(id)
 
 public fn_execute_restart(taskid)
 {
-	// Debounce the console-audit hook for this one _restart — cmd_restart
-	// already sent the audit embed. The hook fires inside server_exec below,
-	// so the flag's lifetime is this call.
-	g_ownRestartPending = true;
+	// cmd_restart already sent the audit embed; the console hook skips this
+	// one _restart. It fires inside server_exec, so clear it after either way.
+	copy(g_ownControlPending, charsmax(g_ownControlPending), "_restart");
 	server_cmd("_restart");
 	server_exec();
+	g_ownControlPending[0] = EOS;
 }
 
 // ===========================================================================
@@ -1717,18 +2004,26 @@ public cmd_quit(id)
 		return PLUGIN_HANDLED;
 	}
 
+	new gate = control_gate(id, "quit");
+	if (gate == CONTROL_HOLD)
+		return PLUGIN_HANDLED;
+
 	new adminName[32], adminAuth[35];
 	get_user_name(id, adminName, charsmax(adminName));
 	get_user_authid(id, adminAuth, charsmax(adminAuth));
 
+	new liveNote[48];
+	if (gate == CONTROL_GO_LIVE)
+		copy(liveNote, charsmax(liveNote), " during a live match (confirmed)");
+
 	// Log to server
-	log_amx("[KTP] QUIT: Admin '%s' <%s> initiated server shutdown", adminName, adminAuth);
+	log_amx("[KTP] QUIT: Admin '%s' <%s> initiated server shutdown%s", adminName, adminAuth, liveNote);
 
 	// Send to Discord audit channels
 	new description[256];
 	formatex(description, charsmax(description),
-		"**Admin:** %s (`%s`)^n**Action:** Server Shutdown^n_Server may take up to 60 seconds to restart._",
-		adminName, adminAuth);
+		"**Admin:** %s (`%s`)^n**Action:** Server Shutdown%s^n_Server may take up to 60 seconds to restart._",
+		adminName, adminAuth, liveNote);
 	ktp_discord_send_embed_audit("<:KTP:1002382703020212245> Admin Server Shutdown", description, KTP_DISCORD_COLOR_RED);
 
 	// Notify players
@@ -1742,8 +2037,10 @@ public cmd_quit(id)
 
 public fn_execute_quit(taskid)
 {
+	copy(g_ownControlPending, charsmax(g_ownControlPending), "quit");
 	server_cmd("quit");
 	server_exec();
+	g_ownControlPending[0] = EOS;
 }
 
 // ===========================================================================
@@ -2014,20 +2311,25 @@ execute_changemap(admin_id, const mapName[], const displayName[])
 	new currentMap[32];
 	get_mapname(currentMap, charsmax(currentMap));
 
+	// .changemap is open to every player; only say "Admin" for one who holds a flag.
+	new role[8];
+	copy(role, charsmax(role), (get_user_flags(admin_id) & ~ADMIN_USER) ? "Admin" : "Player");
+
 	// Log to server
-	log_amx("[KTP] CHANGEMAP: Admin '%s' <%s> changed map from %s to %s (%s)",
-		adminName, adminAuth, currentMap, mapName, displayName);
+	log_amx("[KTP] CHANGEMAP: %s '%s' <%s> changed map from %s to %s (%s)",
+		role, adminName, adminAuth, currentMap, mapName, displayName);
 
 	// Send to Discord audit channels
-	new description[256];
+	new description[256], title[64];
 	formatex(description, charsmax(description),
-		"**Admin:** %s (`%s`)^n**From:** %s^n**To:** %s (`%s`)",
-		adminName, adminAuth, currentMap, displayName, mapName);
-	ktp_discord_send_embed_audit("<:KTP:1002382703020212245> Admin Map Change", description, KTP_DISCORD_COLOR_ORANGE);
+		"**%s:** %s (`%s`)^n**From:** %s^n**To:** %s (`%s`)",
+		role, adminName, adminAuth, currentMap, displayName, mapName);
+	formatex(title, charsmax(title), "<:KTP:1002382703020212245> %s Map Change", role);
+	ktp_discord_send_embed_audit(title, description, KTP_DISCORD_COLOR_ORANGE);
 
 	// Notify players
-	client_print(0, print_chat, "[KTP] Map changing to %s in %d seconds (admin: %s)",
-		displayName, CHANGELEVEL_COUNTDOWN_SECS, adminName);
+	client_print(0, print_chat, "[KTP] Map changing to %s in %d seconds (%s: %s)",
+		displayName, CHANGELEVEL_COUNTDOWN_SECS, role, adminName);
 
 	// Lock to prevent concurrent changemap requests (race condition fix)
 	g_changeMapInProgress = true;
@@ -2208,8 +2510,9 @@ public task_changelevel_safety()
 // silently re-banning one person on one box. Only a game-side actor can removeid,
 // which is what makes a revocation actually propagate.
 //
-// We remove ONLY what we applied. g_acApplied is the record of that; an in-game
-// admin ban never appears in it and is therefore never lifted by a list refresh.
+// We remove ONLY what we applied. g_acApplied is the record of that. An id an
+// admin also banned in-game (g_gameBan*) keeps the admin's ban when the central
+// entry is revoked, and an in-game .unban cannot lift a central ban.
 // ─────────────────────────────────────────────────────────────────────────────
 get_ac_bans_path(path[], len)
 {
@@ -2301,7 +2604,8 @@ refresh_ac_ban_list(bool:force)
 			copy(epochStr, charsmax(epochStr), line[epochStart]);
 		epoch = str_to_num(epochStr);
 
-		if (!equal(sid, "STEAM_", 6))
+		// The sid reaches server_cmd: strict shape only.
+		if (!is_valid_steamid_shape(sid))
 		{
 			malformed++;
 			log_amx("[KTP] AC_BANLIST_MALFORMED skipped: '%s'", line);
@@ -2356,8 +2660,10 @@ refresh_ac_ban_list(bool:force)
 		added++;
 	}
 
-	// Remove what WE applied and the list no longer carries. Anything an in-game admin
-	// banned is absent from g_acApplied, so it survives untouched.
+	// Remove what WE applied and the list no longer carries. If an admin also banned
+	// the id in-game, put the admin's ban back instead: the central banid replaced
+	// it in the engine's filter.
+	new restored = 0;
 	for (new i = 0; i < g_acAppliedCount; i++)
 	{
 		new bool:stillListed = false;
@@ -2369,14 +2675,34 @@ refresh_ac_ban_list(bool:force)
 				break;
 			}
 		}
-		if (!stillListed)
+		if (stillListed)
+			continue;
+
+		new gi = game_ban_find(g_acApplied[i]);
+		if (gi != -1 && (g_gameBanEpoch[gi] == 0 || g_gameBanEpoch[gi] > now))
 		{
-			server_cmd("removeid %s", g_acApplied[i]);
-			removed++;
+			new minutes = 0;
+			if (g_gameBanEpoch[gi] > 0)
+				minutes = (g_gameBanEpoch[gi] - now + 59) / 60;
+			server_cmd("banid %d %s", minutes, g_acApplied[i]);
+			log_amx("[KTP] AC_BANLIST_REVOKED_KEPT_ADMIN_BAN sid=%s minutes=%d", g_acApplied[i], minutes);
+			restored++;
+			continue;
 		}
+		server_cmd("removeid %s", g_acApplied[i]);
+		removed++;
 	}
-	if (added || removed)
+	if (added || removed || restored)
 		server_exec();
+
+	// removeid only edits memory. writeid persists it, or an AC ban an earlier
+	// writeid saved to banned.cfg comes back at the next boot, where nothing
+	// lifts it again.
+	if (removed || restored)
+	{
+		remove_task(TASK_FLUSH_BANLIST);
+		set_task(0.1, "task_flush_banlist", TASK_FLUSH_BANLIST);
+	}
 
 	// Rebuild the applied set from what the list actually holds now.
 	g_acAppliedCount = 0;
@@ -2389,6 +2715,43 @@ refresh_ac_ban_list(bool:force)
 	}
 	g_acGeneration = generation;
 
-	log_amx("[KTP] AC_BANLIST_APPLIED generation=%d active=%d added=%d removed=%d expired=%d malformed=%d",
-		generation, g_acAppliedCount, added, removed, skippedExpired, malformed);
+	// banid filters new connections only; drop anyone already on the server.
+	if (added)
+	{
+		remove_task(TASK_AC_BAN_DROP);
+		set_task(0.5, "task_ac_ban_drop", TASK_AC_BAN_DROP);
+	}
+
+	log_amx("[KTP] AC_BANLIST_APPLIED generation=%d active=%d added=%d removed=%d kept_admin=%d expired=%d malformed=%d",
+		generation, g_acAppliedCount, added, removed, restored, skippedExpired, malformed);
+}
+
+ac_drop_if_listed(id)
+{
+	if (!is_user_connected(id) || is_user_bot(id) || is_user_hltv(id))
+		return;
+
+	new auth[35];
+	get_user_authid(id, auth, charsmax(auth));
+	if (!ac_is_applied(auth))
+		return;
+
+	new name[32], ip[22];
+	get_user_name(id, name, charsmax(name));
+	get_user_ip(id, ip, charsmax(ip), 1);
+	log_amx("[KTP] AC_BANLIST_DROPPED '%s' <%s> (%s)", name, auth, ip);
+	ktp_drop_client(id, "Banned (KTP central ban list)");
+}
+
+public task_ac_ban_drop()
+{
+	new players[32], num;
+	get_players(players, num, "ch");
+	for (new i = 0; i < num; i++)
+		ac_drop_if_listed(players[i]);
+}
+
+public task_ac_drop_player(taskid)
+{
+	ac_drop_if_listed(taskid - TASK_AC_DROP_BASE);
 }

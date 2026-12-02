@@ -2,6 +2,81 @@
 
 All notable changes to KTP Admin Audit will be documented in this file.
 
+## [2.8.0] - 2026-12-02
+
+### Fixed — the failed-RCON Discord summary had stopped firing
+
+2.7.20 gave the central ban poll the same task ID as the 60 s failed-RCON summary.
+`plugin_cfg` removed the poll's ID before re-arming it, which deleted the summary task
+every map, so "RCON Auth Failures" never posted after that build went live (the per-failure
+`RCON AUTH FAIL` log lines were unaffected). The poll now has its own ID, and every task ID
+sits in one block so the next one cannot reuse a number.
+
+### Fixed — console shutdowns were never audited
+
+The console hook skipped source 1 as "RCON", but source 1 is the engine's command buffer:
+the host console, LinuxGSM's tmux input, `server_cmd`, exec'd configs and the command an
+rcon runs all arrive there. So "Console Server Control" never fired, and a shutdown routed
+through an rcon `alias` or `exec` (which the engine's rcon refusal does not cover) left no
+line from this plugin. The rcon hook now marks the one command it is about to run and the
+console hook skips only that one; every other source-1 `quit`/`exit`/`restart`/`_restart`
+is logged and posted. Inside the nightly restart window (02:55-03:20 server local time) it is
+logged but not posted, so the 03:00 LinuxGSM stop does not post an embed per instance. Our own
+`.restart`/`.quit` are skipped once each and the marker is cleared after the call, so the
+`.restart` debounce no longer lingers.
+
+### Fixed — central ban list (2.7.20 follow-ups)
+
+- **A revocation is persisted.** A revocation ran `removeid` with no `writeid`. If an
+  earlier in-game ban had written the AC ban to `banned.cfg`, it came back at the next boot
+  and nothing lifted it. The refresh now schedules the deferred `writeid` whenever it
+  removes or restores anything.
+- **The central list and in-game bans no longer overrule each other.** `.unban` of an id on
+  the central list is refused (logged), since it would only hold on one instance until the
+  next restart. In-game bans are now tracked, permanent ones included, so a central
+  revocation of an id an admin also banned puts the admin's ban back instead of lifting it.
+  Admin bans are re-applied at boot before the central list, so the central `banid` lands last.
+- **A newly listed player already on the server is dropped** (`AC_BANLIST_DROPPED`), on the
+  refresh that adds them and on join, which also covers a player who stayed connected
+  across a map change.
+- **SteamIDs from the ban record file and the central list must have the strict
+  `STEAM_X:Y:Z` shape** before they reach `server_cmd`; anything else counts as malformed.
+  A missing or non-numeric epoch in the record file is malformed too, now that epoch 0
+  means permanent.
+
+### Changed
+
+- **Every successful RCON command is logged by name and source IP** (`RCON: <name> from
+  <ip>`), never with its arguments, compared case-insensitively. With `sv_rcon_condebug 0`
+  on the fleet this is the only RCON record. An embed ("RCON Command") posts only for
+  `banid`, `removeid`, `addip`, `removeip`, `changelevel`, `map`, `exec`, `alias`,
+  `sv_password` and `rcon_password`. Arguments are shown only for the filter, map and
+  `exec` commands and never when they mention a password.
+- The RCON restart embed is titled "RCON restart attempt (refused by engine)": the engine
+  refuses `restart`/`_restart` over rcon since 3.22.0.931.
+- `.changemap` is open to every player, so the log, embed and chat say "Player" unless the
+  caller holds an admin flag.
+- `task_flush_unbans` reads with `while (fgets(...))` like the other readers, and keeps
+  reading past the cap so a match further down still counts.
+- README and CLAUDE.md no longer claim every action reaches Discord.
+
+### Added
+
+- **Optional kick/ban reason.** `.kick <reason>` / `.ban <reason>` carries the text to the
+  log line, the embed and the drop message. Never required.
+- **Live-match guard on `.restart` / `.quit`.** During a live match the first try is held
+  and the admin must send `.restart confirm` / `.quit confirm` within 10 seconds. A confirmed
+  one is marked as such in the log and embed.
+
+### Upgrade notes
+
+- The ban record file now also holds permanent in-game bans (`unban_epoch` 0) and its cap is
+  256 lines. Rolling back to 2.7.20 is safe: that build reads an epoch-0 line as malformed
+  and drops it at its boot rewrite, which loses only the marker (the ban itself is in
+  `banned.cfg`).
+- Permanent in-game bans made before 2.8.0 have no record, so a central revocation of the
+  same id would still lift them.
+
 ## [2.7.20] - 2026-08-09
 
 ### Added — apply the central KTP ban list distributed from the AC API
