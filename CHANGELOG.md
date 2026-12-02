@@ -20,6 +20,7 @@ embed points at the AC API audit for that generation instead of naming an admin.
 The reader stops at the 256-entry cap, before the terminator, so the incomplete check always
 fired first and `AC_BANLIST_CAPPED` could never be logged. The cap is now checked first.
 
+## [2.8.0] - 2026-12-02
 
 ### Fixed — the failed-RCON Discord summary had stopped firing
 

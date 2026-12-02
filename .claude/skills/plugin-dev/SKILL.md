@@ -6,7 +6,7 @@ description: Use BEFORE writing or modifying any KTPAdminAudit Pawn code — men
 # KTPAdminAudit Development
 
 This plugin runs the fleet's only audited kick/ban/changemap/restart path on a
-production fleet (24 instances) with active players. Follow every rule below;
+production fleet with active players. Follow every rule below;
 when a rule and your instinct disagree, the rule wins — each one was paid for
 with a production incident or a reviewer-caught near-miss.
 
@@ -64,17 +64,14 @@ kick/ban but not (yet) for `.changemap`:
   `ADMIN_IMMUNITY` at execute time, and re-validate the target's SteamID
   against the one captured at menu-selection time (slots recycle on
   disconnect; a slot index alone is never identity).
-- **Known open gap:** `ktp_is_match_active()` is checked exactly once, when
-  `.changemap`'s menu opens (`cmd_changemap`). It is never re-checked in
-  `execute_changemap()` or in either changelevel-firing task
-  (`task_changelevel_countdown` / `task_changelevel_safety`) before the final
-  `server_cmd("changelevel ...")`. `.changemap` requires no admin flag — any
-  connected player can open it — so a match going live while the menu sits
-  open can still force-end it. If you touch `.changemap`, close this gap
-  (re-check liveness at execute time and again immediately before firing,
-  aborting with a chat message if a match started) rather than assuming the
-  existing race fixes already cover it — they cover other races in the same
-  path, not this one.
+- **`.changemap` re-checks match liveness at every step (since 2.7.18).**
+  `ktp_is_match_active()` runs when the menu opens, again at execute time,
+  and through `abort_changemap_if_match_live()` on every
+  `task_changelevel_countdown` tick and in `task_changelevel_safety` before
+  its fire. The menu has no timeout and `.changemap` needs no admin flag, so a
+  match can go live while it sits open; KTPMatchHandler ends a live match on
+  ANY changelevel. Keep every one of those checks if you touch this path —
+  dropping one reopens the force-end.
 - When adding any new menu or deferred action: capture the actor's and
   target's authid (not just slot) at capture time, and re-verify every
   permission/state precondition immediately before the action fires, not just
@@ -132,12 +129,16 @@ out to the scratch dir over running tools "in place".
 2. **Compile**: `wsl bash -c "cd '/mnt/n/Nein_/KTP Git Projects/KTPAdminAudit' && bash compile.sh"`
    (outputs `compiled/`, auto-stages to the KTP DoD Server test tree).
 3. **Review**: `ktp-code-review` agent before any fleet stage.
-4. **Fleet stage**: deploy as `.new` via paramiko (see root CLAUDE.md § SSH);
-   verify staged md5 on all 24 active instances.
-5. **Post-activation verify** (after the nightly): 24/24 on the new md5, no
-   leftover `.new`, and check `/tmp` for cores — `find /tmp -maxdepth 1 -name
-   'core.*' -mtime -1` on every host. A game-tree core search proves nothing
-   (matches only core.so/core.ini/core.wav).
+4. **Fleet stage**: `KTPInfrastructure/scripts/stage-wave.py`, run through
+   `run-fleet-script.py` from a detached worktree at `origin/main`, with
+   `--pull-live <dir>` (the fleet keeps no rollback copy) and an
+   `--expect <basename>=<md5>` pin per artifact. It stages `.new` for the
+   03:00 ET swap and verifies the staged md5 on every target instance.
+5. **Post-activation verify** (after the nightly): every instance on the new
+   md5, no leftover `.new`, and check `/tmp` for cores — `find /tmp -maxdepth 1
+   -name 'core.*' ! -name '*.bt' ! -name '*.reported' -mtime -1` on every host
+   (without the exclusions the crash reporter's sidecars count as cores). A
+   game-tree core search proves nothing (matches only core.so/core.ini/core.wav).
 
 ## Comments
 Short, explain *why* not *what*, no ticket/finding IDs, never delete a

@@ -20,6 +20,7 @@ This will:
 - `KTPAdminAudit.sma` - Main plugin source
 - `compile.sh` - WSL compile script
 - `compiled/` - Compiled .amxx output
+- `tests/` - pytest checks of the audit hooks, run by `hook-tests.yml` (`_pawn_sim.py` simulates the Pawn paths under test)
 
 ## Purpose
 Menu-based admin system with comprehensive audit logging:
@@ -50,11 +51,11 @@ Note: `.changemap` is available to ALL players (no admin flag required) but bloc
 
 ## Server Deployment
 
-Deploy compiled plugin to production servers using Python/Paramiko.
-
-**Remote Path:** `~/dod-{port}/serverfiles/dod/addons/ktpamx/plugins/KTPAdminAudit.amxx`
-
-See `N:\Nein_\KTP Git Projects\CLAUDE.md` for paramiko SSH documentation.
+A new build is staged as `KTPAdminAudit.amxx.new` in each instance's plugins dir
+(`~/dod-{port}/serverfiles/dod/addons/ktpamx/plugins/`) and swaps in at the 03:00 ET nightly
+restart — the only activation path; extension mode never reloads plugins on map change. Stage a
+wave with `KTPInfrastructure/scripts/stage-wave.py`, never by writing `KTPAdminAudit.amxx`
+directly. The live build's md5 is recorded outside this repo (the root `fleet-versions` skill), not here.
 
 ## Related Projects
 - `N:\Nein_\KTP Git Projects\KTPAMXX` - Custom AMX Mod X fork (compiler source)
