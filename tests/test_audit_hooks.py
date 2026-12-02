@@ -221,3 +221,80 @@ def test_task_ids_are_unique_and_clear_of_per_player_ranges():
         assert not span & taken, name
         taken |= span
     assert not taken & set(singles.values())
+
+
+# ---- central ban list: Discord posts only for a refusal ----
+
+def verdict(sim, generation, parsed, declared, capped=False):
+    return sim.call("ac_banlist_accepted", [generation, parsed, declared, capped])
+
+
+def test_accepted_list_posts_nothing(sim):
+    assert verdict(sim, 7000001, 12, 12) is True
+    assert verdict(sim, 7000002, 0, 0) is True
+    assert sim.embeds == []
+
+
+def test_incomplete_list_posts_one_embed(sim):
+    sim.g["g_acAppliedCount"] = 11
+    assert verdict(sim, 7000003, 9, 12) is False
+    assert len(sim.embeds) == 1
+    title, body = sim.embeds[0]
+    assert "REFUSED" in title
+    assert "KTP - Test 1" in body and "generation 7000003" in body
+    assert "INCOMPLETE (9 rows read, 12 declared)" in body and "(11 entries)" in body
+    assert "Acting admin:" in body
+    assert any("AC_BANLIST_INCOMPLETE" in line for line in sim.logs)
+
+
+def test_missing_terminator_is_incomplete(sim):
+    assert verdict(sim, 7000003, 9, -1) is False
+    assert len(sim.embeds) == 1 and "no END terminator" in sim.embeds[0][1]
+
+
+def test_capped_list_posts_one_embed_as_capped(sim):
+    # The read stops at the cap before the terminator, so declared is -1 here.
+    assert verdict(sim, 7000004, sim.g["MAX_AC_BANS"], -1, True) is False
+    assert len(sim.embeds) == 1
+    assert "CAPPED (more than 256 entries)" in sim.embeds[0][1]
+    assert any("AC_BANLIST_CAPPED" in line for line in sim.logs)
+    assert not any("AC_BANLIST_INCOMPLETE" in line for line in sim.logs)
+
+
+def test_each_distinct_refusal_posts_its_own_embed(sim):
+    verdict(sim, 7000005, 9, 12)
+    verdict(sim, 7000006, 3, 14)
+    verdict(sim, 7000007, 256, -1, True)
+    assert len(sim.embeds) == 3
+
+
+def test_the_poll_rereading_one_refused_file_posts_once(sim):
+    for _ in range(5):
+        assert verdict(sim, 7000008, 9, 12) is False
+    assert len(sim.embeds) == 1
+    assert sum("AC_BANLIST_INCOMPLETE" in line for line in sim.logs) == 5
+
+
+def test_same_refusal_after_an_accepted_list_posts_again(sim):
+    verdict(sim, 7000009, 9, 12)
+    verdict(sim, 7000010, 12, 12)
+    verdict(sim, 7000009, 9, 12)
+    assert len(sim.embeds) == 2
+
+
+def test_refusal_embed_carries_no_secret(sim):
+    sim.cvars["rcon_password"] = SECRET
+    sim.cvars["sv_password"] = SECRET
+    verdict(sim, 7000011, 1, 2)
+    assert sim.embeds and SECRET not in _everything(sim)
+
+
+def test_refresh_posts_only_through_the_refusal_path():
+    # refresh_ac_ban_list reads a file and loops, so the simulator cannot run it;
+    # pin its shape instead: the verdict gates the apply and nothing else posts.
+    code = SOURCE.read_text(encoding="utf-8")
+    start = code.index("\nrefresh_ac_ban_list(bool:force)")
+    body = code[start:code.index("\nac_drop_if_listed(", start)]
+    assert "ktp_discord" not in body
+    gate = body.index("if (!ac_banlist_accepted(")
+    assert gate < body.index("server_cmd(")

@@ -1,8 +1,8 @@
-/* KTP Admin Audit v2.8.0
+/* KTP Admin Audit v2.9.0
  * Menu-based admin kick/ban/changemap with full audit logging
  *
  * AUTHOR: Nein_
- * VERSION: 2.8.0
+ * VERSION: 2.9.0
  * DATE: 2026-12-02
  * GITHUB: https://github.com/afraznein/KTPAdminAudit
  *
@@ -60,6 +60,10 @@
  * bans are recorded with epoch 0 so the central list knows they are admin bans)
  *
  * ========== CHANGELOG ==========
+ * v2.9.0 (2026-12-02) - A central ban list this server refuses (incomplete or
+ *   capped) posts one Discord embed per distinct refused file; an accepted
+ *   list still posts nothing. A capped list is now reported as capped.
+ *
  * v2.8.0 (2026-12-02) - Audit-gap fixes and four small features: separate
  *   task IDs (the failed-RCON summary works again), console shutdowns from the
  *   command buffer audited, every rcon command name logged, central-list
@@ -289,7 +293,7 @@ native ktp_drop_client(id, const reason[] = "");
 native ktp_is_match_active();
 
 #define PLUGIN_NAME    "KTP Admin Audit"
-#define PLUGIN_VERSION "2.8.0"
+#define PLUGIN_VERSION "2.9.0"
 #define PLUGIN_AUTHOR  "Nein_"
 
 // Menu action constants
@@ -403,6 +407,8 @@ new g_acAppliedCount = 0;
 // Generation from the list header. -1 means "nothing applied yet", which is
 // distinct from generation 0 (an empty-but-valid list).
 new g_acGeneration = -1;
+// Key of the last refusal posted to Discord; cleared when a list is accepted.
+new g_acRefusalPosted[64];
 
 new bool:g_writeidPending = false;
 new bool:g_timedBansReapplied = false; // globals persist across map changes — latches reapply to once per boot
@@ -2584,6 +2590,55 @@ bool:ac_is_applied(const sid[])
 	return false;
 }
 
+// Refusals only: the AC API audits every central-list change, but it cannot see
+// this instance keep its old list. Posted once per distinct refused file, since
+// the poll re-reads the same file every minute.
+bool:ac_banlist_accepted(generation, parsed, declared, bool:capped)
+{
+	new outcome[16];
+	// Capped first: the read stops at the cap, so a capped file never reaches its
+	// terminator and would otherwise be reported as incomplete.
+	if (capped)
+	{
+		copy(outcome, charsmax(outcome), "CAPPED");
+		log_amx("[KTP] AC_BANLIST_CAPPED list exceeds %d entries — KEEPING previous list", MAX_AC_BANS);
+	}
+	// A list that does not carry its terminator is a PARTIAL file. Keep whatever we
+	// already applied and say so — applying a fragment would silently unban everyone
+	// past the truncation point, which is the one failure that looks like success.
+	else if (declared < 0 || declared != parsed)
+	{
+		copy(outcome, charsmax(outcome), "INCOMPLETE");
+		log_amx("[KTP] AC_BANLIST_INCOMPLETE parsed=%d declared=%d — KEEPING previous list (%d entries)",
+			parsed, declared, g_acAppliedCount);
+	}
+	else
+	{
+		g_acRefusalPosted[0] = EOS;
+		return true;
+	}
+
+	new key[64];
+	formatex(key, charsmax(key), "%s %d %d %d", outcome, generation, parsed, declared);
+	if (equal(key, g_acRefusalPosted))
+		return false;
+	copy(g_acRefusalPosted, charsmax(g_acRefusalPosted), key);
+
+	new server[64], detail[96], description[512];
+	get_cvar_string("hostname", server, charsmax(server));
+	if (capped)
+		formatex(detail, charsmax(detail), "more than %d entries", MAX_AC_BANS);
+	else if (declared < 0)
+		formatex(detail, charsmax(detail), "%d rows read, no END terminator", parsed);
+	else
+		formatex(detail, charsmax(detail), "%d rows read, %d declared", parsed, declared);
+	formatex(description, charsmax(description),
+		"**Server:** %s^n**Action:** apply central ban list generation %d^n**Outcome:** %s (%s); kept the previous list (%d entries)^n**Acting admin:** not carried in the list file; see the AC API audit for generation %d",
+		server, generation, outcome, detail, g_acAppliedCount, generation);
+	ktp_discord_send_embed_audit("<:KTP:1002382703020212245> Central Ban List REFUSED", description, KTP_DISCORD_COLOR_RED);
+	return false;
+}
+
 public task_ac_ban_poll()
 {
 	refresh_ac_ban_list(false);
@@ -2656,20 +2711,8 @@ refresh_ac_ban_list(bool:force)
 	}
 	fclose(file);
 
-	// A list that does not carry its terminator is a PARTIAL file. Keep whatever we
-	// already applied and say so — applying a fragment would silently unban everyone
-	// past the truncation point, which is the one failure that looks like success.
-	if (endRows < 0 || endRows != count)
-	{
-		log_amx("[KTP] AC_BANLIST_INCOMPLETE parsed=%d declared=%d — KEEPING previous list (%d entries)",
-			count, endRows, g_acAppliedCount);
+	if (!ac_banlist_accepted(generation, count, endRows, capped))
 		return;
-	}
-	if (capped)
-	{
-		log_amx("[KTP] AC_BANLIST_CAPPED list exceeds %d entries — KEEPING previous list", MAX_AC_BANS);
-		return;
-	}
 	if (!force && generation >= 0 && generation == g_acGeneration)
 		return;   // unchanged; the common path, and it costs one read
 

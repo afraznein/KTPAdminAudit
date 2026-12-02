@@ -360,6 +360,7 @@ class Sim:
         self.clock_hhmm = "1200"
         self.match_live = False
         self.say_args = ""
+        self.cvars = {"hostname": "KTP - Test 1"}
         self.logs: list[str] = []
         self.embeds: list[tuple[str, str]] = []
         self.chat: list[str] = []
@@ -395,6 +396,9 @@ class Sim:
             return 0
         if name == "get_user_authid":
             out(1, "STEAM_0:0:42")
+            return 0
+        if name == "get_cvar_string":
+            out(1, self.cvars.get(str(args[0]), ""))
             return 0
         if name in ("contain", "containi"):
             hay, needle = str(args[0]), str(args[1])

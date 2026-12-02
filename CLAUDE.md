@@ -30,8 +30,9 @@ Menu-based admin system with comprehensive audit logging:
 
 Admin actions are logged to the console log and posted to the Discord audit channels.
 Not everything posts: RCON commands outside a short list, console shutdowns inside the
-nightly restart window, and central ban list events are console-log only (README §
-Discord Notification Format).
+nightly restart window, and accepted central ban list changes are console-log only (README §
+Discord Notification Format). A central list this server refuses (incomplete or capped)
+posts one embed per distinct refused file.
 
 ## Dependencies
 - **KTP-ReHLDS 3.20+** - For `RH_SV_Rcon` and `RH_Host_Changelevel_f` hooks
