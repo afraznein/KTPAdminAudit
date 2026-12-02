@@ -20,7 +20,7 @@ Designed to work with KTP ReHLDS where kick/ban console commands are blocked at 
 - **Ban Duration Selection** - 1 hour, 1 day, 1 week, or permanent
 - **Optional Reason** - `.kick <reason>` / `.ban <reason>` carries the text to the log, the embed and the drop message (v2.8.0+)
 - **Timed-Ban Persistence** - Timed bans survive server restarts via `ktp_timed_bans.ini` (v2.7.16+); `.unban <steamid>` lifts one cleanly (v2.7.17+)
-- **Central Ban List** - Applies `ktp_ac_bans.ini` from the AC API (v2.7.20+); drops a listed player who is already connected, refuses an in-game `.unban` of a central ban, and never lifts an admin ban on the same id when the central entry is revoked (v2.8.0+). Console log only, no Discord embed
+- **Central Ban List** - Applies `ktp_ac_bans.ini` from the AC API (v2.7.20+); drops a listed player who is already connected, refuses an in-game `.unban` of a central ban, and never lifts an admin ban on the same id when the central entry is revoked (v2.8.0+). Accepted changes are console log only (the AC API audits them); a list this server refuses as incomplete or capped posts one embed (v2.9.0+)
 - **Discord Audit Logging** - Real-time notifications to all configured audit channels
 - **RCON Audit Logging** - Every successful RCON command is logged by **name** with its source IP, never its arguments (v2.8.0+). With `sv_rcon_condebug 0` this is the only RCON record. A short list (ban/IP filters, map changes, `exec`, `alias`, password changes, quit/restart attempts) also posts an embed. Failed RCON auth attempts are batched into per-minute Discord summaries (ReHLDS .928+; working again from v2.8.0, a task-ID clash had stopped them)
 - **Console Shutdown Audit** - `quit`/`exit`/`restart`/`_restart` from the command buffer (host console, LinuxGSM's tmux input, `server_cmd`, exec'd configs) is logged and posted, except inside the nightly restart window (02:55-03:20 server local time), where it is logged only (v2.8.0+)
@@ -193,11 +193,14 @@ Duration: 1 day
 Audit embed types: Admin KICK, Admin KICK (invalid SteamID), Admin BAN, Admin UNBAN,
 Admin Map Change / Player Map Change (by whether the caller holds an admin flag), Admin
 Server Restart, Admin Server Shutdown, Console Server Control, RCON Command, RCON restart
-attempt (refused by engine), RCON Quit BLOCKED, and RCON Auth Failures.
+attempt (refused by engine), RCON Quit BLOCKED, RCON Auth Failures, and Central Ban List
+REFUSED (v2.9.0+: this server kept its previous list because the new one was incomplete or
+over the 256-entry cap; one embed per distinct refused file, not one per poll).
 
 **Console log only, no embed:** every RCON command outside the short list, a refused
 `.unban` of a central ban, a held `.restart`/`.quit`, console shutdowns inside the nightly
-restart window, and every central ban list event (`AC_BANLIST_*`).
+restart window, and every accepted central ban list change (`AC_BANLIST_APPLIED`,
+`AC_BANLIST_DROPPED` and the rest). The AC API already audits those changes.
 
 ## Troubleshooting
 

@@ -2,7 +2,24 @@
 
 All notable changes to KTP Admin Audit will be documented in this file.
 
-## [2.8.0] - 2026-12-02
+## [2.9.0] - 2026-12-02
+
+### Changed — a refused central ban list now reaches Discord
+
+An accepted central ban list change still posts nothing: the AC API audits those. When this
+server refuses a list and keeps its previous one, it now posts one "Central Ban List REFUSED"
+embed naming the server, the generation it refused, the outcome (incomplete or capped, with
+the row counts) and the entries it kept. The AC API cannot see that outcome, which is local
+to one instance. The 60 s poll re-reads the same refused file every minute, so a refusal
+posts once per distinct file (outcome, generation and row counts), and again only after a
+list has been accepted in between. The list file does not carry who made the change, so the
+embed points at the AC API audit for that generation instead of naming an admin.
+
+### Fixed — a capped list was reported as incomplete
+
+The reader stops at the 256-entry cap, before the terminator, so the incomplete check always
+fired first and `AC_BANLIST_CAPPED` could never be logged. The cap is now checked first.
+
 
 ### Fixed — the failed-RCON Discord summary had stopped firing
 
