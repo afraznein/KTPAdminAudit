@@ -24,6 +24,7 @@ INCLUDE_CONSTANTS = {
 
 # Natives whose argument at these positions is a string, so `x[i]` means "from i".
 STRING_ARGS = {
+    "rcon_token_end": {0},
     "copy": {2}, "contain": {0, 1}, "containi": {0, 1}, "equal": {0, 1}, "equali": {0, 1},
     "strlen": {0}, "str_to_num": {0}, "log_amx": None, "formatex": None,
     "ktp_discord_send_embed_audit": {0, 1}, "client_print": None,
@@ -230,7 +231,17 @@ class Parser:
                 self.take(",")
             self.take(";")
             return ("new", decls)
-        if kind == "id" and v in ("for", "while", "do", "switch", "static"):
+        if kind == "id" and v == "while":
+            self.take()
+            self.take("(")
+            cond = self.expr()
+            self.take(")")
+            return ("while", cond, self.statement())
+        if kind == "id" and v in ("break", "continue"):
+            self.take()
+            self.take(";")
+            return (v,)
+        if kind == "id" and v in ("for", "do", "switch", "static"):
             raise NotImplementedError(f"statement {v!r} is not simulated")
         e = self.expr()
         self.take(";")
@@ -295,6 +306,9 @@ class Parser:
                         self.take()
                 self.take(")")
                 node = ("call", node[1], args)
+            elif self.peek("++") or self.peek("--"):
+                _, op = self.take()
+                node = ("postinc", node, 1 if op == "++" else -1)
             elif self.peek("["):
                 self.take()
                 if self.peek("]"):          # charsmax(x[]): the row, not an element
@@ -305,6 +319,14 @@ class Parser:
                 node = ("index", node, idx)
             else:
                 return node
+
+
+class _Break(Exception):
+    pass
+
+
+class _Continue(Exception):
+    pass
 
 
 class _Return(Exception):
@@ -452,6 +474,22 @@ class Sim:
                 local[name] = self._eval(init, local)
         elif kind == "expr":
             self._eval(node[1], local)
+        elif kind == "while":
+            guard = 0
+            while self._eval(node[1], local):
+                guard += 1
+                if guard > 100_000:
+                    raise RuntimeError("runaway loop")
+                try:
+                    self._exec(node[2], local)
+                except _Break:
+                    break
+                except _Continue:
+                    continue
+        elif kind == "break":
+            raise _Break()
+        elif kind == "continue":
+            raise _Continue()
         else:
             raise NotImplementedError(kind)
 
@@ -514,6 +552,12 @@ class Sim:
                     "+": lambda: a + b, "-": lambda: a - b, "*": lambda: a * b,
                     "/": lambda: a // b if isinstance(a, int) and isinstance(b, int) else a / b,
                     "%": lambda: a % b, "&": lambda: int(a) & int(b), "|": lambda: int(a) | int(b)}[op]()
+        if kind == "postinc":
+            if node[1][0] != "var":
+                raise NotImplementedError("++ on a non-variable")
+            old = self._lookup(node[1][1], local)
+            self._store(node[1][1], old + node[2], local)
+            return old
         if kind == "assign":
             op, target, value = node[1], node[2], self._eval(node[3], local)
             if target[0] == "index" and op == "=":

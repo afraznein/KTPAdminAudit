@@ -35,10 +35,14 @@ logged but not posted, so the 03:00 LinuxGSM stop does not post an embed per ins
   the central list is refused (logged), since it would only hold on one instance until the
   next restart. In-game bans are now tracked, permanent ones included, so a central
   revocation of an id an admin also banned puts the admin's ban back instead of lifting it.
-  Admin bans are re-applied at boot before the central list, so the central `banid` lands last.
+  Admin bans are re-applied at boot before the central list, so the central `banid` lands last,
+  and an in-game ban of an id the central list already covers is recorded without replacing
+  the central filter. An expired timed central entry no longer counts as listed.
+- **A pending `writeid` survives a map change.** It is flagged and flushed in `plugin_cfg`
+  if the changelevel cleared its task.
 - **A newly listed player already on the server is dropped** (`AC_BANLIST_DROPPED`), on the
-  refresh that adds them and on join, which also covers a player who stayed connected
-  across a map change.
+  refresh that adds them and on join (both `client_authorized` and `client_putinserver`),
+  which also covers a player who stayed connected across a map change.
 - **SteamIDs from the ban record file and the central list must have the strict
   `STEAM_X:Y:Z` shape** before they reach `server_cmd`; anything else counts as malformed.
   A missing or non-numeric epoch in the record file is malformed too, now that epoch 0
@@ -48,7 +52,9 @@ logged but not posted, so the 03:00 LinuxGSM stop does not post an embed per ins
 
 - **Every successful RCON command is logged by name and source IP** (`RCON: <name> from
   <ip>`), never with its arguments, compared case-insensitively. With `sv_rcon_condebug 0`
-  on the fleet this is the only RCON record. An embed ("RCON Command") posts only for
+  on the fleet this is the only RCON record. The name ends at any byte the engine's
+  tokenizer ends it at (tab and newline included), so a tab-separated password cannot ride
+  in on it. An embed ("RCON Command") posts only for
   `banid`, `removeid`, `addip`, `removeip`, `changelevel`, `map`, `exec`, `alias`,
   `sv_password` and `rcon_password`. Arguments are shown only for the filter, map and
   `exec` commands and never when they mention a password.
@@ -74,6 +80,9 @@ logged but not posted, so the 03:00 LinuxGSM stop does not post an embed per ins
   256 lines. Rolling back to 2.7.20 is safe: that build reads an epoch-0 line as malformed
   and drops it at its boot rewrite, which loses only the marker (the ban itself is in
   `banned.cfg`).
+- Permanent records never expire, so the file grows with every permanent ban. Past 256
+  distinct ids the boot rewrite drops the extra records (logged); the bans themselves stay in
+  `banned.cfg`, only their admin-ban marker is lost.
 - Permanent in-game bans made before 2.8.0 have no record, so a central revocation of the
   same id would still lift them.
 

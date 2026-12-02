@@ -38,6 +38,10 @@ def console(sim, name, source=1):
     f"amx_cvar sv_password {SECRET}",
     f"banid 0 STEAM_0:0:1 password {SECRET}",
     f"exec {SECRET}_password.cfg",
+    f"rcon_password\t{SECRET}",
+    f"sv_password\n{SECRET}",
+    f'"rcon_password {SECRET}',
+    f'"rcon_password"\t{SECRET}',
 ])
 def test_password_argument_never_logged_or_posted(sim, command):
     rcon(sim, command)
@@ -64,6 +68,16 @@ def test_every_successful_command_is_logged_but_only_the_short_list_posts(sim):
     rcon(sim, "amx_ktp_versions")
     assert sim.logs == [f"[KTP] RCON: status from {IP}", f"[KTP] RCON: amx_ktp_versions from {IP}"]
     assert sim.embeds == []
+
+
+@pytest.mark.parametrize("command,name", [
+    ("status", "status"), ("  status  ", "status"), ('"status"', "status"),
+    ("banid\t0 STEAM_0:0:1", "banid"), ("rcon_password\tx", "rcon_password"),
+    ('"rcon_password x', "rcon_password"), ("", "(empty)"),
+])
+def test_name_ends_where_the_engine_tokenizer_ends_it(sim, command, name):
+    rcon(sim, command)
+    assert sim.logs[0] == f"[KTP] RCON: {name} from {IP}"
 
 
 def test_command_names_compare_case_insensitively(sim):
@@ -115,6 +129,13 @@ def test_the_command_an_rcon_runs_is_not_reported_twice(sim):
 def test_a_stale_rcon_marker_does_not_hide_a_later_console_quit(sim):
     rcon(sim, "status")
     sim.now += 0.05
+    console(sim, "quit")
+    assert any("Console Server Control" in t for t, _ in sim.embeds)
+
+
+def test_any_later_command_clears_the_rcon_marker(sim):
+    rcon(sim, "quit")
+    console(sim, "say", source=0)   # the rcon command never reached the hook
     console(sim, "quit")
     assert any("Console Server Control" in t for t, _ in sim.embeds)
 

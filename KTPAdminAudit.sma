@@ -398,11 +398,13 @@ new g_gameBanCount = 0;
 #define AC_BANS_POLL_SECONDS 60.0
 
 new g_acApplied[MAX_AC_BANS][35];
+new g_acAppliedEpoch[MAX_AC_BANS];   // 0 = permanent
 new g_acAppliedCount = 0;
 // Generation from the list header. -1 means "nothing applied yet", which is
 // distinct from generation 0 (an empty-but-valid list).
 new g_acGeneration = -1;
 
+new bool:g_writeidPending = false;
 new bool:g_timedBansReapplied = false; // globals persist across map changes — latches reapply to once per boot
 
 // RCON failure batching — the Discord relay has no queue and failed-rcon
@@ -510,6 +512,8 @@ public plugin_cfg()
 		task_flush_ban_records();
 	if (g_pendingUnbanCount > 0)
 		task_flush_unbans();
+	if (g_writeidPending)
+		task_flush_banlist();
 
 	g_rconCmdPending[0] = EOS;
 	g_ownControlPending[0] = EOS;
@@ -532,17 +536,27 @@ public plugin_cfg()
 	set_task(AC_BANS_POLL_SECONDS, "task_ac_ban_poll", TASK_AC_BAN_POLL, _, _, "b");
 }
 
+// A player who stayed connected across a map change, or whose ban landed
+// while they were loading, never meets the engine's connect-time filter.
+// Checked at both points: the SteamID may still be pending at putinserver.
+ac_check_join(id)
+{
+	if (is_user_bot(id) || is_user_hltv(id))
+		return;
+	new auth[35];
+	get_user_authid(id, auth, charsmax(auth));
+	if (ac_is_applied(auth) && !task_exists(id + TASK_AC_DROP_BASE))
+		set_task(0.5, "task_ac_drop_player", id + TASK_AC_DROP_BASE);
+}
+
+public client_authorized(id)
+{
+	ac_check_join(id);
+}
+
 public client_putinserver(id)
 {
-	// A player who stayed connected across a map change, or whose ban landed
-	// while they were loading, never meets the engine's connect-time filter.
-	if (!is_user_bot(id) && !is_user_hltv(id))
-	{
-		new auth[35];
-		get_user_authid(id, auth, charsmax(auth));
-		if (ac_is_applied(auth))
-			set_task(0.5, "task_ac_drop_player", id + TASK_AC_DROP_BASE);
-	}
+	ac_check_join(id);
 
 	// Announce to admins with a delay
 	if (!is_user_bot(id) && !is_user_hltv(id))
@@ -779,8 +793,7 @@ public cmd_unban(id)
 	// rewrite.
 	server_cmd("removeid %s", args);
 	server_exec();
-	remove_task(TASK_FLUSH_BANLIST);
-	set_task(0.1, "task_flush_banlist", TASK_FLUSH_BANLIST);
+	schedule_writeid();
 	queue_timed_ban_removal(args);
 	game_ban_untrack(args);
 
@@ -1343,10 +1356,18 @@ execute_ban(admin_id, target_id, duration)
 		// Execute the ban using SteamID (without kick - kick command is blocked)
 		// banid adds to in-memory ban list; server_exec flushes immediately so ban
 		// is active before the player is dropped. Deferred writeid saves to disk.
-		server_cmd("banid %d %s", duration, targetAuth);
-		server_exec();
-		remove_task(TASK_FLUSH_BANLIST);
-		set_task(0.1, "task_flush_banlist", TASK_FLUSH_BANLIST);
+		// A central ban already covers the id: a timed banid here would replace
+		// its filter and let it expire. Record the admin ban, leave the filter.
+		if (ac_is_applied(targetAuth))
+		{
+			log_amx("[KTP] BAN: %s is on the central ban list - engine filter left as is", targetAuth);
+		}
+		else
+		{
+			server_cmd("banid %d %s", duration, targetAuth);
+			server_exec();
+			schedule_writeid();
+		}
 
 		// writeid only persists permanent filters — timed bans are re-applied
 		// from this record at boot; permanent ones are recorded too so a
@@ -1369,9 +1390,18 @@ execute_ban(admin_id, target_id, duration)
 	g_menuAction[admin_id] = ACTION_NONE;
 }
 
-// Deferred ban file flush — avoids blocking menu handler with disk I/O
+// Deferred ban file flush — avoids blocking menu handler with disk I/O.
+// The flag outlives a map change, which clears the task; plugin_cfg flushes it.
+schedule_writeid()
+{
+	g_writeidPending = true;
+	remove_task(TASK_FLUSH_BANLIST);
+	set_task(0.1, "task_flush_banlist", TASK_FLUSH_BANLIST);
+}
+
 public task_flush_banlist()
 {
+	g_writeidPending = false;
 	server_cmd("writeid");
 	server_exec();
 }
@@ -1632,27 +1662,26 @@ log_failed_attempt(id, const action[])
 // RCON Audit Logging (KTP-ReHLDS hook)
 // ===========================================================================
 
-// First token of an rcon command (the engine's own tokenizer strips one pair of
-// quotes) and the text after it.
+// The engine's tokenizer ends a token at any byte <= ' ' (tab, newline too), so
+// the name must end there as well or a tab-separated password rides in on it.
+rcon_token_end(const s[])
+{
+	new i = 0;
+	while (s[i] > ' ' && s[i] != '"')
+		i++;
+	return i;
+}
+
+// First token of an rcon command (an opening quote is skipped) and the text after it.
 rcon_split(const command[], name[], nameLen, args[], argsLen)
 {
 	new buf[192];
 	copy(buf, charsmax(buf), command);
 	trim(buf);
 
-	new start = 0, stop = 0, len = strlen(buf);
-	if (buf[0] == '"')
-	{
-		start = 1;
-		stop = contain(buf[1], "^"");
-		stop = (stop == -1) ? len : stop + 1;
-	}
-	else
-	{
-		stop = contain(buf, " ");
-		if (stop == -1)
-			stop = len;
-	}
+	new start = (buf[0] == '"') ? 1 : 0;
+	new len = strlen(buf);
+	new stop = start + rcon_token_end(buf[start]);
 
 	copy(name, min(stop - start, nameLen), buf[start]);
 	if (stop < len)
@@ -1849,16 +1878,18 @@ public hook_ExecuteServerStringCmd(const cmd[], source, id)
 	// cmd is the command name alone. Source 0 is a client string command, which
 	// never runs a shutdown; 1 is the command buffer: host console, LinuxGSM,
 	// server_cmd, exec'd configs, and the command a successful rcon runs.
-	if (source == 0)
-		return HC_CONTINUE;
-
-	if (source == 1 && g_rconCmdPending[0])
+	// The rcon command runs straight after its hook, so whatever comes next
+	// either is that command or proves it never ran: clear the marker either way.
+	if (g_rconCmdPending[0])
 	{
-		new bool:fromRcon = (equali(cmd, g_rconCmdPending) && get_gametime() == g_rconCmdStamp);
+		new bool:fromRcon = (source == 1 && equali(cmd, g_rconCmdPending) && get_gametime() == g_rconCmdStamp);
 		g_rconCmdPending[0] = EOS;
 		if (fromRcon)
 			return HC_CONTINUE;   // already audited by hook_SV_Rcon
 	}
+
+	if (source == 0)
+		return HC_CONTINUE;
 
 	if (!(equali(cmd, "quit") || equali(cmd, "exit") || equali(cmd, "restart") || equali(cmd, "_restart")))
 		return HC_CONTINUE;
@@ -2542,11 +2573,14 @@ parse_ac_end_rows(const line[])
 	return str_to_num(line[11]);
 }
 
+// An expired timed entry stays in the set until the generation changes, but
+// the engine has already let it go, so it no longer counts.
 bool:ac_is_applied(const sid[])
 {
+	new now = get_systime();
 	for (new i = 0; i < g_acAppliedCount; i++)
 		if (equal(g_acApplied[i], sid))
-			return true;
+			return (g_acAppliedEpoch[i] == 0 || g_acAppliedEpoch[i] > now);
 	return false;
 }
 
@@ -2699,10 +2733,7 @@ refresh_ac_ban_list(bool:force)
 	// writeid saved to banned.cfg comes back at the next boot, where nothing
 	// lifts it again.
 	if (removed || restored)
-	{
-		remove_task(TASK_FLUSH_BANLIST);
-		set_task(0.1, "task_flush_banlist", TASK_FLUSH_BANLIST);
-	}
+		schedule_writeid();
 
 	// Rebuild the applied set from what the list actually holds now.
 	g_acAppliedCount = 0;
@@ -2711,6 +2742,7 @@ refresh_ac_ban_list(bool:force)
 		if (epochs[i] > 0 && epochs[i] <= now)
 			continue;
 		copy(g_acApplied[g_acAppliedCount], charsmax(g_acApplied[]), sids[i]);
+		g_acAppliedEpoch[g_acAppliedCount] = epochs[i];
 		g_acAppliedCount++;
 	}
 	g_acGeneration = generation;
