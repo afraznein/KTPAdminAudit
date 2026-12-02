@@ -1,6 +1,6 @@
 # KTP Admin Audit Plugin
 
-**Version:** 2.8.0
+**Version:** 2.9.0
 **Author:** Nein_
 **Date:** December 2026
 
