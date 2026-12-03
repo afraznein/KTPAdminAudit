@@ -2,6 +2,36 @@
 
 All notable changes to KTP Admin Audit will be documented in this file.
 
+## [2.10.0] - 2026-12-03
+
+### Fixed — an in-game `.ban` was only a kick
+
+KTP-ReHLDS refuses `banid`, `removeid` and `writeid` unconditionally, and every ban and unban
+here was one of those console commands. So `.ban` dropped the player and logged and posted a
+ban, and the player could reconnect at once; the boot re-apply of timed bans did nothing
+either. Admin bans are now enforced by the plugin at `client_authorized`/`client_putinserver`,
+the way the central list already was: the ban table (`g_gameBan*`, loaded from
+`ktp_timed_bans.ini` at boot and persisting across map changes) is checked at join, a
+permanent or unexpired entry drops the player, and a timed one stops matching when it expires.
+`.unban` clears the table entry and the record line. Every `banid`/`removeid`/`writeid` call
+is gone, and so is the central list's re-apply of an admin ban on revocation: the two tables
+are separate, so a central entry that lapses or is revoked never lifts an admin ban.
+
+The ban embed no longer goes out for a ban that will not hold: an invalid SteamID, or a full
+table (256 live bans; an expired slot is reused first), posts an "Admin KICK" embed that says
+the ban is not enforced, and nothing is recorded. The `.unban` embed says whether this server
+had an active admin ban for the id.
+
+Bans stay per server, as they were when the engine held them. `banned.cfg` is no longer read
+or written by anything.
+
+### Fixed — central list generation overflowed at ban id 2148
+
+The generation is `MAX(id) * 1000000` plus the revoked count, a 64-bit value, and it was read
+with `str_to_num` into a 32-bit cell. From id 2148 every generation saturated to 2147483647, so
+every later list looked unchanged and new central bans and revocations waited for the next
+restart. The generation is now kept and compared as text.
+
 ## [2.9.0] - 2026-12-02
 
 ### Changed — a refused central ban list now reaches Discord

@@ -3,7 +3,7 @@ import re
 
 import pytest
 
-from tests._pawn_sim import SOURCE, Sim
+from tests._pawn_sim import CONFIGS_DIR, SOURCE, Sim, Source
 
 SECRET = "s3cr3tVALUEzz"
 IP = "203.0.113.7:27005"
@@ -230,14 +230,14 @@ def verdict(sim, generation, parsed, declared, capped=False):
 
 
 def test_accepted_list_posts_nothing(sim):
-    assert verdict(sim, 7000001, 12, 12) is True
-    assert verdict(sim, 7000002, 0, 0) is True
+    assert verdict(sim, "7000001", 12, 12) is True
+    assert verdict(sim, "7000002", 0, 0) is True
     assert sim.embeds == []
 
 
 def test_incomplete_list_posts_one_embed(sim):
     sim.g["g_acAppliedCount"] = 11
-    assert verdict(sim, 7000003, 9, 12) is False
+    assert verdict(sim, "7000003", 9, 12) is False
     assert len(sim.embeds) == 1
     title, body = sim.embeds[0]
     assert "REFUSED" in title
@@ -248,13 +248,13 @@ def test_incomplete_list_posts_one_embed(sim):
 
 
 def test_missing_terminator_is_incomplete(sim):
-    assert verdict(sim, 7000003, 9, -1) is False
+    assert verdict(sim, "7000003", 9, -1) is False
     assert len(sim.embeds) == 1 and "no END terminator" in sim.embeds[0][1]
 
 
 def test_capped_list_posts_one_embed_as_capped(sim):
     # The read stops at the cap before the terminator, so declared is -1 here.
-    assert verdict(sim, 7000004, sim.g["MAX_AC_BANS"], -1, True) is False
+    assert verdict(sim, "7000004", sim.g["MAX_AC_BANS"], -1, True) is False
     assert len(sim.embeds) == 1
     assert "CAPPED (more than 256 entries)" in sim.embeds[0][1]
     assert any("AC_BANLIST_CAPPED" in line for line in sim.logs)
@@ -262,39 +262,279 @@ def test_capped_list_posts_one_embed_as_capped(sim):
 
 
 def test_each_distinct_refusal_posts_its_own_embed(sim):
-    verdict(sim, 7000005, 9, 12)
-    verdict(sim, 7000006, 3, 14)
-    verdict(sim, 7000007, 256, -1, True)
+    verdict(sim, "7000005", 9, 12)
+    verdict(sim, "7000006", 3, 14)
+    verdict(sim, "7000007", 256, -1, True)
     assert len(sim.embeds) == 3
 
 
 def test_the_poll_rereading_one_refused_file_posts_once(sim):
     for _ in range(5):
-        assert verdict(sim, 7000008, 9, 12) is False
+        assert verdict(sim, "7000008", 9, 12) is False
     assert len(sim.embeds) == 1
     assert sum("AC_BANLIST_INCOMPLETE" in line for line in sim.logs) == 5
 
 
 def test_same_refusal_after_an_accepted_list_posts_again(sim):
-    verdict(sim, 7000009, 9, 12)
-    verdict(sim, 7000010, 12, 12)
-    verdict(sim, 7000009, 9, 12)
+    verdict(sim, "7000009", 9, 12)
+    verdict(sim, "7000010", 12, 12)
+    verdict(sim, "7000009", 9, 12)
     assert len(sim.embeds) == 2
 
 
 def test_refusal_embed_carries_no_secret(sim):
     sim.cvars["rcon_password"] = SECRET
     sim.cvars["sv_password"] = SECRET
-    verdict(sim, 7000011, 1, 2)
+    verdict(sim, "7000011", 1, 2)
     assert sim.embeds and SECRET not in _everything(sim)
 
 
 def test_refresh_posts_only_through_the_refusal_path():
-    # refresh_ac_ban_list reads a file and loops, so the simulator cannot run it;
-    # pin its shape instead: the verdict gates the apply and nothing else posts.
+    # Pin the shape as well as running it: the verdict gates the generation
+    # compare, and nothing in the refresh posts or reaches the engine.
     code = SOURCE.read_text(encoding="utf-8")
     start = code.index("\nrefresh_ac_ban_list(bool:force)")
-    body = code[start:code.index("\nac_drop_if_listed(", start)]
-    assert "ktp_discord" not in body
-    gate = body.index("if (!ac_banlist_accepted(")
-    assert gate < body.index("server_cmd(")
+    body = code[start:code.index("\nban_source(", start)]
+    assert "ktp_discord" not in body and "server_cmd" not in body
+    assert body.index("if (!ac_banlist_accepted(") < body.index("equal(generation, g_acGeneration)")
+
+
+# ---- bans are enforced by the plugin at join (the engine refuses banid) ----
+
+ADMIN, TARGET, OTHER = 1, 2, 3
+ADMIN_SID, TARGET_SID, OTHER_SID = "STEAM_0:0:100", "STEAM_0:1:777", "STEAM_0:0:888"
+BANS_FILE = f"{CONFIGS_DIR}/ktp_timed_bans.ini"
+AC_FILE = f"{CONFIGS_DIR}/ktp_ac_bans.ini"
+
+
+def seat(sim, pid, auth, flags=0):
+    sim.players[pid] = {"auth": auth, "name": f"P{pid}", "connected": True, "flags": flags}
+
+
+def arm(sim):
+    seat(sim, ADMIN, ADMIN_SID, sim.g["ADMIN_BAN"])
+    seat(sim, TARGET, TARGET_SID)
+    seat(sim, OTHER, OTHER_SID)
+    return sim
+
+
+@pytest.fixture
+def bans(sim):
+    return arm(sim)
+
+
+def ban(sim, minutes, target=TARGET, flush=True):
+    sim.g["g_menuTargetAuth"][ADMIN] = sim.players[target]["auth"]
+    sim.call("execute_ban", [ADMIN, target, minutes])
+    if flush:
+        sim.run_tasks()
+
+
+def join(sim, pid, auth):
+    """Connect pid with auth; return the drop reasons it met."""
+    seat(sim, pid, auth)
+    sim.drops.clear()
+    sim.call("client_authorized", [pid])
+    sim.call("client_putinserver", [pid])
+    sim.run_tasks()
+    return [reason for who, reason in sim.drops if who == pid]
+
+
+def unban(sim, sid):
+    sim.say_args = f".unban {sid}"
+    sim.call("cmd_unban", [ADMIN])
+    sim.run_tasks()
+
+
+def restart(sim):
+    """A new process: fresh globals, the same disk and clock."""
+    fresh = arm(Sim(Source(text=sim.src.raw)))
+    fresh.files = sim.files
+    fresh.systime = sim.systime
+    fresh.call("plugin_cfg", [])
+    fresh.run_tasks()
+    return fresh
+
+
+def central_list(sim, generation, rows):
+    body = "".join(f"{sid}|{epoch}|test\n" for sid, epoch in rows)
+    sim.files[AC_FILE] = (f"; version=1 generation={generation} rows={len(rows)} rendered_utc=x\n"
+                          f"{body}; END rows={len(rows)} generation={generation}\n")
+    sim.call("refresh_ac_ban_list", [False])
+    sim.run_tasks()
+
+
+def mutated(old, new):
+    raw = SOURCE.read_text(encoding="utf-8")
+    assert raw.count(old) == 1, old
+    return arm(Sim(Source(text=raw.replace(old, new))))
+
+
+def test_ban_then_reconnect_is_dropped_at_join(bans):
+    ban(bans, 0)
+    assert bans.drops == [(TARGET, "Banned by admin (permanent)")]
+    assert join(bans, TARGET, TARGET_SID) == ["Banned by admin (permanent)"]
+    assert join(bans, OTHER, OTHER_SID) == []   # control: an unbanned id joins
+    assert any("ADMIN_BAN_DROPPED" in line for line in bans.logs)
+
+
+def test_the_engine_is_never_asked_to_ban(bans):
+    ban(bans, 60)
+    join(bans, TARGET, TARGET_SID)
+    unban(bans, TARGET_SID)
+    central_list(bans, "1000001", [(OTHER_SID, 0)])
+    central_list(bans, "1000002", [])
+    assert bans.server_cmds == []
+
+
+def test_no_engine_ban_command_is_left_in_the_source():
+    code = SOURCE.read_text(encoding="utf-8")
+    assert not re.search(r'server_cmd\("(banid|removeid|writeid)', code)
+
+
+def test_ban_embed_claims_no_engine_filter(bans):
+    ban(bans, 1440)
+    title, body = bans.embeds[-1]
+    assert "Admin BAN" in title and "**Duration:** 1 day" in body
+    assert not re.search(r"banid|filter|engine", body, re.I)
+
+
+def test_timed_ban_holds_until_it_expires(bans):
+    ban(bans, 60)
+    assert join(bans, TARGET, TARGET_SID) == ["Banned by admin (1 hour left)"]
+    bans.systime += 1800
+    assert join(bans, TARGET, TARGET_SID) == ["Banned by admin (30 minutes left)"]
+    bans.systime += 1801
+    assert join(bans, TARGET, TARGET_SID) == []
+
+
+def test_unban_lets_the_player_back_in(bans):
+    ban(bans, 0)
+    unban(bans, TARGET_SID)
+    assert join(bans, TARGET, TARGET_SID) == []
+    title, body = bans.embeds[-1]
+    assert "UNBAN" in title and "admin ban lifted" in body
+    assert not re.search(r"removeid|writeid", body)
+    assert TARGET_SID not in bans.files[BANS_FILE]
+    assert join(restart(bans), TARGET, TARGET_SID) == []
+
+
+def test_unban_of_an_id_with_no_ban_says_so(bans):
+    unban(bans, OTHER_SID)
+    assert "no active admin ban" in bans.embeds[-1][1]
+
+
+def test_bans_survive_a_restart(bans):
+    ban(bans, 0)
+    ban(bans, 60, target=OTHER)
+    after = restart(bans)
+    assert join(after, TARGET, TARGET_SID) == ["Banned by admin (permanent)"]
+    assert join(after, OTHER, OTHER_SID) == ["Banned by admin (1 hour left)"]
+
+
+def test_an_expired_ban_is_pruned_at_restart(bans):
+    ban(bans, 60)
+    bans.systime += 3601
+    after = restart(bans)
+    assert join(after, TARGET, TARGET_SID) == []
+    assert TARGET_SID not in after.files[BANS_FILE]
+    assert any("TIMED_BAN_EXPIRED" in line for line in after.logs)
+
+
+def test_a_ban_just_before_a_map_change_is_kept(bans):
+    ban(bans, 0, flush=False)
+    bans.tasks.clear()                 # the changelevel clears every task
+    bans.call("plugin_cfg", [])
+    assert TARGET_SID in bans.files[BANS_FILE]
+    assert join(bans, TARGET, TARGET_SID) == ["Banned by admin (permanent)"]
+
+
+def test_invalid_steamid_is_kick_only(bans):
+    seat(bans, TARGET, "STEAM_ID_PENDING")
+    ban(bans, 0)
+    assert "Admin KICK (invalid SteamID)" in bans.embeds[-1][0]
+    assert bans.g["g_gameBanCount"] == 0 and BANS_FILE not in bans.files
+
+
+def fill_ban_table(sim, epoch):
+    for i in range(sim.g["MAX_TIMED_BANS"]):
+        sim.g["g_gameBanSid"][i] = f"STEAM_0:0:{50000 + i}"
+        sim.g["g_gameBanEpoch"][i] = epoch
+    sim.g["g_gameBanCount"] = sim.g["MAX_TIMED_BANS"]
+
+
+def test_full_table_reports_a_kick_not_a_ban(bans):
+    fill_ban_table(bans, 0)
+    ban(bans, 0)
+    assert "admin ban table full" in bans.embeds[-1][0]
+    assert "ban not enforced" in bans.embeds[-1][1]
+    assert BANS_FILE not in bans.files
+    assert join(bans, TARGET, TARGET_SID) == []
+
+
+def test_full_table_reuses_an_expired_slot(bans):
+    fill_ban_table(bans, bans.systime + 600)
+    bans.g["g_gameBanEpoch"][7] = bans.systime - 1
+    ban(bans, 0)
+    assert bans.embeds[-1][0].endswith("Admin BAN")
+    assert join(bans, TARGET, TARGET_SID) == ["Banned by admin (permanent)"]
+
+
+def test_unban_of_a_central_ban_is_refused(bans):
+    central_list(bans, "1000001", [(TARGET_SID, 0)])
+    unban(bans, TARGET_SID)
+    assert join(bans, TARGET, TARGET_SID) == ["Banned (KTP central ban list)"]
+
+
+def test_central_addition_drops_a_connected_player(bans):
+    central_list(bans, "1000001", [(TARGET_SID, 0)])
+    assert (TARGET, "Banned (KTP central ban list)") in bans.drops
+    assert (OTHER, "Banned (KTP central ban list)") not in bans.drops
+
+
+def test_central_ban_lapsing_keeps_an_admin_ban(bans):
+    ban(bans, 0)
+    central_list(bans, "1000001", [(TARGET_SID, bans.systime + 600), (OTHER_SID, bans.systime + 600)])
+    assert join(bans, TARGET, TARGET_SID) == ["Banned (KTP central ban list)"]
+    bans.systime += 601
+    assert join(bans, TARGET, TARGET_SID) == ["Banned by admin (permanent)"]
+    assert join(bans, OTHER, OTHER_SID) == []    # control: central-only ban lapsed
+    central_list(bans, "2000000", [])            # and a revocation
+    assert join(bans, TARGET, TARGET_SID) == ["Banned by admin (permanent)"]
+
+
+# ---- central list generation: 64-bit, compared as text ----
+
+@pytest.mark.parametrize("first,second", [
+    ("2147483647", "2148000001"),
+    ("2148000001", "2148000002"),
+    ("9223372036854775806", "9223372036854775807"),
+])
+def test_generation_change_past_32_bits_is_applied(bans, first, second):
+    central_list(bans, first, [(OTHER_SID, 0)])
+    central_list(bans, second, [(OTHER_SID, 0), (TARGET_SID, 0)])
+    assert bans.g["g_acGeneration"] == second
+    assert join(bans, TARGET, TARGET_SID) == ["Banned (KTP central ban list)"]
+
+
+def test_unchanged_generation_is_not_reapplied(bans):
+    central_list(bans, "2148000001", [(OTHER_SID, 0)])
+    central_list(bans, "2148000001", [(OTHER_SID, 0)])
+    assert sum("AC_BANLIST_APPLIED generation=2148000001" in line for line in bans.logs) == 1
+
+
+# ---- mutation checks: each scenario fails when its fix is taken out ----
+
+def test_join_scenario_fails_without_admin_ban_enforcement():
+    m = mutated("if (ban_source(auth) != BAN_NONE && !task_exists",
+                "if (ac_is_applied(auth) && !task_exists")
+    ban(m, 0)
+    assert join(m, TARGET, TARGET_SID) == []
+
+
+def test_generation_scenario_fails_with_a_32_bit_compare():
+    m = mutated("generation[0] && equal(generation, g_acGeneration)",
+                "generation[0] && str_to_num(generation) == str_to_num(g_acGeneration)")
+    central_list(m, "2148000001", [(OTHER_SID, 0)])
+    central_list(m, "2148000002", [(OTHER_SID, 0), (TARGET_SID, 0)])
+    assert join(m, TARGET, TARGET_SID) == []

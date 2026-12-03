@@ -20,13 +20,20 @@ INCLUDE_CONSTANTS = {
     "PLUGIN_CONTINUE": 0, "PLUGIN_HANDLED": 1,
     "KTP_DISCORD_COLOR_ORANGE": 0xFF8800, "KTP_DISCORD_COLOR_RED": 0xFF0000,
     "print_chat": 3, "ADMIN_RCON": 1 << 11,
+    "ADMIN_IMMUNITY": 1 << 0, "ADMIN_KICK": 1 << 2, "ADMIN_BAN": 1 << 3,
+    "_": 0, "MAX_PLAYERS": 32,
 }
+
+INT32_MAX = 2**31 - 1
+INT32_MIN = -2**31
+CONFIGS_DIR = "addons/ktpamx/configs"
 
 # Natives whose argument at these positions is a string, so `x[i]` means "from i".
 STRING_ARGS = {
     "rcon_token_end": {0},
     "copy": {2}, "contain": {0, 1}, "containi": {0, 1}, "equal": {0, 1}, "equali": {0, 1},
-    "strlen": {0}, "str_to_num": {0}, "log_amx": None, "formatex": None,
+    "strlen": {0}, "str_to_num": {0}, "log_amx": None, "formatex": None, "format": None,
+    "fprintf": None,
     "ktp_discord_send_embed_audit": {0, 1}, "client_print": None,
 }
 
@@ -86,21 +93,30 @@ class PerSlot(dict):
         return self.default
 
 
+def _is_number_array(dims: list[str], tagged: bool) -> bool:
+    """One dimension holds numbers when it is tagged, sized per slot (33) or by a
+    MAX_ table constant; any other single dimension is a string buffer."""
+    return len(dims) == 1 and (tagged or dims[0] == "33" or dims[0].startswith("MAX_"))
+
+
 class Source:
-    def __init__(self, path: Path = SOURCE):
-        self.raw = path.read_text(encoding="utf-8")
+    def __init__(self, path: Path = SOURCE, text: str | None = None):
+        self.raw = path.read_text(encoding="utf-8") if text is None else text
         self.code = _strip_comments(self.raw)
         self.defines = {}
         for m in re.finditer(r"^#define (\w+)\s+(-?[\d.]+)\b", self.code, re.M):
             v = m.group(2)
             self.defines[m.group(1)] = float(v) if "." in v else int(v)
+        for m in re.finditer(r'^#define (\w+)\s+"([^"]*)"', self.code, re.M):
+            self.defines[m.group(1)] = _unescape(m.group(2))
         self.globals = {}
         for m in re.finditer(r"^new (bool:|Float:)?\s*(g_\w+)((?:\[[^\]]*\])*)(?: = ([^;]+))?;",
                              self.code, re.M):
             tag, name, array, init = m.groups()
-            if array.count("[") == 2:
+            dims = re.findall(r"\[([^\]]*)\]", array)
+            if len(dims) == 2:
                 self.globals[name] = PerSlot("")       # one string per row
-            elif array and tag:
+            elif array and _is_number_array([d.strip() for d in dims], bool(tag)):
                 self.globals[name] = PerSlot(0)        # one number per row
             elif array:
                 self.globals[name] = ""
@@ -211,17 +227,24 @@ class Parser:
             value = None if self.peek(";") else self.expr()
             self.take(";")
             return ("return", value)
-        if kind == "id" and v == "new":
+        if kind == "id" and v in ("new", "static"):
             self.take()
             decls = []
             while True:
                 _, name = self.take()
                 init = ("num", 0)
+                dims = []
                 while self.peek("["):
+                    self.take("[")
+                    size = []
                     while not self.peek("]"):
-                        self.take()
+                        size.append(str(self.take()[1]))
                     self.take("]")
-                    init = ("str", "")
+                    dims.append("".join(size))
+                if len(dims) == 2:
+                    init = ("rows", "")
+                elif dims:
+                    init = ("rows", 0) if _is_number_array(dims, False) else ("str", "")
                 if self.peek("="):
                     self.take()
                     init = self.expr()
@@ -241,7 +264,23 @@ class Parser:
             self.take()
             self.take(";")
             return (v,)
-        if kind == "id" and v in ("for", "do", "switch", "static"):
+        if kind == "id" and v == "for":
+            self.take()
+            self.take("(")
+            if self.peek(";"):
+                self.take(";")
+                init = None
+            elif self.peek() == ("id", "new"):
+                init = self.statement()
+            else:
+                init = ("expr", self.expr())
+                self.take(";")
+            cond = None if self.peek(";") else self.expr()
+            self.take(";")
+            step = None if self.peek(")") else self.expr()
+            self.take(")")
+            return ("for", init, cond, step, self.statement())
+        if kind == "id" and v in ("do", "switch"):
             raise NotImplementedError(f"statement {v!r} is not simulated")
         e = self.expr()
         self.take(";")
@@ -364,8 +403,24 @@ class Sim:
         self.logs: list[str] = []
         self.embeds: list[tuple[str, str]] = []
         self.chat: list[str] = []
+        self.systime = 1_800_000_000
+        self.players: dict[int, dict] = {}
+        self.drops: list[tuple[int, str]] = []
+        self.server_cmds: list[str] = []
+        self.tasks: dict[int, str] = {}
+        self.files: dict[str, str] = {}
+        self._handles: list[list] = []
         self._funcs = {}
         self.as_native: set[str] = set()   # plugin functions a test replaces
+
+    def player(self, pid):
+        return self.players.setdefault(int(pid), {})
+
+    def run_tasks(self):
+        """Fire every pending task once, the way the next server frames would."""
+        while self.tasks:
+            tid, fn = self.tasks.popitem()
+            self.call(fn, [tid])
 
     # ---- natives ----
     def native(self, name, args, out):
@@ -392,10 +447,77 @@ class Sim:
             out(1, self.clock_hhmm)
             return 0
         if name == "get_user_name":
-            out(1, "PlayerOne")
+            out(1, self.player(args[0]).get("name", "PlayerOne"))
             return 0
         if name == "get_user_authid":
-            out(1, "STEAM_0:0:42")
+            out(1, self.player(args[0]).get("auth", "STEAM_0:0:42"))
+            return 0
+        if name == "get_user_ip":
+            out(1, self.player(args[0]).get("ip", "198.51.100.1"))
+            return 0
+        if name == "get_user_flags":
+            return self.player(args[0]).get("flags", 0)
+        if name in ("is_user_bot", "is_user_hltv"):
+            return self.player(args[0]).get(name[8:], False)
+        if name == "is_user_connected":
+            return self.player(args[0]).get("connected", False)
+        if name == "get_players":
+            ids = [i for i, p in sorted(self.players.items())
+                   if p.get("connected") and not p.get("bot") and not p.get("hltv")]
+            out(0, ids)
+            out(1, len(ids))
+            return 0
+        if name == "ktp_drop_client":
+            self.drops.append((int(args[0]), str(args[1])))
+            self.player(args[0])["connected"] = False
+            return 1
+        if name == "isdigit":
+            return 48 <= int(args[0]) <= 57
+        if name == "get_systime":
+            return self.systime
+        if name == "get_configsdir":
+            out(0, CONFIGS_DIR)
+            return 0
+        if name in ("server_cmd", "server_exec"):
+            self.server_cmds.append(pawn_format(args[0], args[1:]) if args else name)
+            return 0
+        if name == "format":
+            out(0, pawn_format(args[2], args[3:])[:int(args[1])])
+            return 0
+        if name == "set_task":
+            self.tasks[int(args[2]) if len(args) > 2 else 0] = str(args[1])
+            return 1
+        if name == "remove_task":
+            return 1 if self.tasks.pop(int(args[0]), None) else 0
+        if name == "task_exists":
+            return int(args[0]) in self.tasks
+        if name == "fopen":
+            path, mode = str(args[0]), str(args[1])
+            if mode == "r" and path not in self.files:
+                return 0
+            if mode == "w":
+                self.files[path] = ""
+            self.files.setdefault(path, "")
+            self._handles.append([path, 0])
+            return len(self._handles)
+        if name == "fgets":
+            handle = self._handles[int(args[0]) - 1]
+            text = self.files[handle[0]]
+            if handle[1] >= len(text):
+                return 0
+            end = text.find("\n", handle[1])
+            end = len(text) if end == -1 else end + 1
+            line = text[handle[1]:end]
+            handle[1] = end
+            out(1, line[:int(args[2])])
+            return len(line)
+        if name == "fprintf":
+            path = self._handles[int(args[0]) - 1][0]
+            self.files[path] += pawn_format(args[1], args[2:])
+            return 0
+        if name == "fclose":
+            return 0
+        if name == "ktp_discord_load_config":
             return 0
         if name == "get_cvar_string":
             out(1, self.cvars.get(str(args[0]), ""))
@@ -406,14 +528,18 @@ class Sim:
                 hay, needle = hay.lower(), needle.lower()
             return hay.find(needle)
         if name == "equal":
-            return str(args[0]) == str(args[1])
+            a, b = str(args[0]), str(args[1])
+            if len(args) > 2 and int(args[2]) > 0:
+                a, b = a[:int(args[2])], b[:int(args[2])]
+            return a == b
         if name == "equali":
             return str(args[0]).lower() == str(args[1]).lower()
         if name == "strlen":
             return len(str(args[0]))
         if name == "str_to_num":
+            # strtol into a 32-bit long saturates, as the 32-bit server does.
             m = re.match(r"\s*-?\d+", str(args[0]))
-            return int(m.group()) if m else 0
+            return max(INT32_MIN, min(INT32_MAX, int(m.group()))) if m else 0
         if name == "min":
             return min(args[0], args[1])
         if name == "charsmax":
@@ -490,6 +616,23 @@ class Sim:
                     break
                 except _Continue:
                     continue
+        elif kind == "for":
+            _, init, cond, step, body = node
+            if init is not None:
+                self._exec(init, local)
+            guard = 0
+            while cond is None or self._eval(cond, local):
+                guard += 1
+                if guard > 100_000:
+                    raise RuntimeError("runaway loop")
+                try:
+                    self._exec(body, local)
+                except _Break:
+                    break
+                except _Continue:
+                    pass
+                if step is not None:
+                    self._eval(step, local)
         elif kind == "break":
             raise _Break()
         elif kind == "continue":
@@ -529,6 +672,8 @@ class Sim:
         kind = node[0]
         if kind in ("num", "str"):
             return node[1]
+        if kind == "rows":
+            return PerSlot(node[1])
         if kind == "var":
             return self._lookup(node[1], local)
         if kind == "not":
@@ -541,7 +686,7 @@ class Sim:
             return self._eval(node[2] if self._eval(node[1], local) else node[3], local)
         if kind == "index":
             base, idx = self._eval(node[1], local), int(self._eval(node[2], local))
-            if isinstance(base, PerSlot):
+            if isinstance(base, (PerSlot, list)):
                 return base[idx]
             return ord(base[idx]) if idx < len(base) else 0
         if kind == "bin":

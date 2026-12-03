@@ -1,6 +1,6 @@
 # KTP Admin Audit Plugin
 
-**Version:** 2.9.0
+**Version:** 2.10.0
 **Author:** Nein_
 **Date:** December 2026
 
@@ -19,8 +19,8 @@ Designed to work with KTP ReHLDS where kick/ban console commands are blocked at 
 - **Immunity Protection** - Players with ADMIN_IMMUNITY (a) cannot be kicked/banned
 - **Ban Duration Selection** - 1 hour, 1 day, 1 week, or permanent
 - **Optional Reason** - `.kick <reason>` / `.ban <reason>` carries the text to the log, the embed and the drop message (v2.8.0+)
-- **Timed-Ban Persistence** - Timed bans survive server restarts via `ktp_timed_bans.ini` (v2.7.16+); `.unban <steamid>` lifts one cleanly (v2.7.17+)
-- **Central Ban List** - Applies `ktp_ac_bans.ini` from the AC API (v2.7.20+); drops a listed player who is already connected, refuses an in-game `.unban` of a central ban, and never lifts an admin ban on the same id when the central entry is revoked (v2.8.0+). Accepted changes are console log only (the AC API audits them); a list this server refuses as incomplete or capped posts one embed (v2.9.0+)
+- **Admin Bans Enforced at Join** - KTP-ReHLDS refuses `banid`, so the plugin enforces every `.ban` itself: the player is dropped at connect until the ban expires or is lifted with `.unban <steamid>`; bans survive restarts via `ktp_timed_bans.ini` (v2.10.0+; before that an in-game ban was only a kick)
+- **Central Ban List** - Enforces `ktp_ac_bans.ini` from the AC API at join (v2.7.20+); drops a listed player who is already connected and refuses an in-game `.unban` of a central ban (v2.8.0+). Admin bans are a separate table, so a central entry expiring or being revoked never lifts one (v2.10.0+). Accepted changes are console log only (the AC API audits them); a list this server refuses as incomplete or capped posts one embed (v2.9.0+)
 - **Discord Audit Logging** - Real-time notifications to all configured audit channels
 - **RCON Audit Logging** - Every successful RCON command is logged by **name** with its source IP, never its arguments (v2.8.0+). With `sv_rcon_condebug 0` this is the only RCON record. A short list (ban/IP filters, map changes, `exec`, `alias`, password changes, quit/restart attempts) also posts an embed. Failed RCON auth attempts are batched into per-minute Discord summaries (ReHLDS .928+; working again from v2.8.0, a task-ID clash had stopped them)
 - **Console Shutdown Audit** - `quit`/`exit`/`restart`/`_restart` from the command buffer (host console, LinuxGSM's tmux input, `server_cmd`, exec'd configs) is logged and posted, except inside the nightly restart window (02:55-03:20 server local time), where it is logged only (v2.8.0+)
@@ -64,7 +64,7 @@ Designed to work with KTP ReHLDS where kick/ban console commands are blocked at 
 |---------|------------|-------------|
 | `.kick [reason]` or `/kick` | ADMIN_KICK (c) | Open kick menu; the optional reason is logged, posted and shown to the player |
 | `.ban [reason]` or `/ban` | ADMIN_BAN (d) | Open ban menu; optional reason as for kick |
-| `.unban <steamid>` or `/unban` | ADMIN_BAN (d) | Lift a ban — removeid + writeid + ban record removal. Refused for an id on the central KTP ban list |
+| `.unban <steamid>` or `/unban` | ADMIN_BAN (d) | Lift an admin ban on this server: clears it from the ban table and `ktp_timed_bans.ini`. Refused for an id on the central KTP ban list |
 | `.changemap` or `/changemap` | All players | Open map selection menu (blocked during matches) |
 | `.restart` or `/restart` | ADMIN_RCON (l) | Restart server (during a live match: `.restart confirm` within 10 s) |
 | `.quit` or `/quit` | ADMIN_RCON (l) | Shutdown server (during a live match: `.quit confirm` within 10 s) |
@@ -122,19 +122,21 @@ Only maps that exist on the server (verified via `maps/<mapname>.bsp`) are shown
 
 **Limits:** Maximum 64 maps can be loaded from ktp_maps.ini.
 
-### Timed-Ban Persistence (`ktp_timed_bans.ini`)
+### Admin Bans (`ktp_timed_bans.ini`)
 
-The engine's `writeid` only saves **permanent** ban filters — a timed `banid` is gone after a server restart (the fleet restarts nightly at 03:00 ET). The plugin owns timed-ban persistence instead:
+KTP-ReHLDS refuses the `banid`, `removeid` and `writeid` console commands (since 3.19.0.895), so the engine holds no bans and `banned.cfg` is never written or honoured. From v2.10.0 the plugin enforces admin bans itself, the same way it enforces the central list:
 
-- Every in-game ban appends a record to `<configsdir>/ktp_timed_bans.ini` (permanent ones since v2.8.0, with `unban_epoch` 0):
+- Every in-game ban is recorded in memory and appended to `<configsdir>/ktp_timed_bans.ini`:
   ```
   steamid|unban_epoch|admin_steamid|target_name|admin_name
   ```
-  `unban_epoch` is a Unix timestamp (`get_systime()` + duration), or 0 for a permanent ban. The names are informational only. Permanent records are not re-applied (the engine's `banned.cfg` carries those); they tell a central-list revocation that an admin banned the same id. A v2.7.x build reads an epoch-0 line as malformed and drops it from the file, which loses only that marker.
-- At boot the plugin reads the file, **drops expired entries** (rewriting the file without them, logged as `TIMED_BAN_EXPIRED`), dedups duplicate SteamIDs (latest line wins), skips malformed lines (content logged), and re-applies each remaining entry with `banid <remaining_minutes> <steamid>` — logged as `TIMED_BAN_REAPPLY sid=... remaining_min=...`.
-- No `writeid` is issued for these — re-application at every boot carries the persistence. Re-apply runs once per process (not on every map change).
-- **To lift a timed ban early: use `.unban <steamid>`** (v2.7.17+) — it runs `removeid` + `writeid` AND removes the SteamID's lines from `ktp_timed_bans.ini` in one step. A bare `removeid` alone is NOT enough: the persisted record re-applies the ban at the next restart.
-- The file is created on the first timed ban; a missing file is normal.
+  `unban_epoch` is a Unix timestamp (`get_systime()` + duration), or 0 for a permanent ban. The names are informational only.
+- At `client_authorized` and again at `client_putinserver`, a player whose SteamID has a permanent or unexpired ban is dropped half a second later with `Banned by admin (permanent)` or `Banned by admin (<time> left)`, logged as `ADMIN_BAN_DROPPED`. A timed ban stops matching the moment it expires; no restart is needed.
+- At boot the plugin reads the file once, **drops expired entries** (rewriting the file without them, logged as `TIMED_BAN_EXPIRED`), dedups duplicate SteamIDs (latest line wins), skips malformed lines (content logged), and loads the rest (`ADMIN_BAN_LOADED sid=... remaining_min=...` per timed ban). The table lives in plugin globals, which persist across map changes.
+- **To lift a ban early: `.unban <steamid>`** removes it from the table at once and from the file on the next frame.
+- Bans are per server: the file is per instance and nothing distributes it. For a fleet-wide ban use the central list (AC admin tools).
+- Only a `STEAM_X:Y:Z` id can be banned. A pending, LAN or bot id is kicked instead, and so is any target when the table already holds 256 live bans; both post an "Admin KICK (...)" embed saying the ban is not enforced.
+- The file is created on the first ban; a missing file is normal.
 
 ### Failed-RCON Audit Batching (ReHLDS .928+)
 
@@ -165,6 +167,7 @@ discord_channel_id_admin=2222222222222222222
 5. For bans, duration selection menu appears
 6. Action is logged to server and Discord
 7. `ktp_drop_client` native kicks the player via ReHLDS API
+8. For bans, the join check drops the player again on every reconnect until the ban expires or is lifted
 
 ### Why ktp_drop_client?
 
