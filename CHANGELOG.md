@@ -6,8 +6,9 @@ All notable changes to KTP Admin Audit will be documented in this file.
 
 ### Fixed — an in-game `.ban` was only a kick
 
-KTP-ReHLDS refuses `banid`, `removeid` and `writeid` unconditionally, and every ban and unban
-here was one of those console commands. So `.ban` dropped the player and logged and posted a
+KTP-ReHLDS refuses `banid` and `removeid` unconditionally, and every ban and unban here
+was one of those console commands (`writeid` still ran, but only rewrote an empty
+`banned.cfg`). So `.ban` dropped the player and logged and posted a
 ban, and the player could reconnect at once; the boot re-apply of timed bans did nothing
 either. Admin bans are now enforced by the plugin at `client_authorized`/`client_putinserver`,
 the way the central list already was: the ban table (`g_gameBan*`, loaded from
@@ -22,8 +23,20 @@ table (256 live bans; an expired slot is reused first), posts an "Admin KICK" em
 the ban is not enforced, and nothing is recorded. The `.unban` embed says whether this server
 had an active admin ban for the id.
 
-Bans stay per server, as they were when the engine held them. `banned.cfg` is no longer read
-or written by anything.
+The ban embed now names the server and says the ban applies there only.
+
+### Fixed — the record file could lose live bans past the 256 cap
+
+The boot load counted expired lines against the 256-entry cap before dropping them, so
+expired lines could crowd out the newest live bans, and the pruning rewrite then deleted
+those from the file. Expired lines are now dropped first (a later expired line still ends
+an earlier ban for the same id), and a file with more live bans than the table holds is
+left as it is rather than rewritten. The `.unban` rewrite had the same cap; it now streams
+the file through a temp copy and renames it over the original, so it keeps every other
+line however long the file is, and a crash mid-write leaves the old file intact.
+
+Bans stay per server, as they were when the engine held them. `banned.cfg` is no longer
+written by this plugin.
 
 ### Fixed — central list generation overflowed at ban id 2148
 

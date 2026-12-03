@@ -124,7 +124,7 @@ Only maps that exist on the server (verified via `maps/<mapname>.bsp`) are shown
 
 ### Admin Bans (`ktp_timed_bans.ini`)
 
-KTP-ReHLDS refuses the `banid`, `removeid` and `writeid` console commands (since 3.19.0.895), so the engine holds no bans and `banned.cfg` is never written or honoured. From v2.10.0 the plugin enforces admin bans itself, the same way it enforces the central list:
+KTP-ReHLDS refuses the `banid` and `removeid` console commands (since 3.19.0.895), so the engine holds no bans. `writeid` still runs, but with nothing in memory it only rewrote an empty `banned.cfg`, and any `banid` lines in that file are refused at boot. From v2.10.0 the plugin enforces admin bans itself, the same way it enforces the central list:
 
 - Every in-game ban is recorded in memory and appended to `<configsdir>/ktp_timed_bans.ini`:
   ```
@@ -132,7 +132,7 @@ KTP-ReHLDS refuses the `banid`, `removeid` and `writeid` console commands (since
   ```
   `unban_epoch` is a Unix timestamp (`get_systime()` + duration), or 0 for a permanent ban. The names are informational only.
 - At `client_authorized` and again at `client_putinserver`, a player whose SteamID has a permanent or unexpired ban is dropped half a second later with `Banned by admin (permanent)` or `Banned by admin (<time> left)`, logged as `ADMIN_BAN_DROPPED`. A timed ban stops matching the moment it expires; no restart is needed.
-- At boot the plugin reads the file once, **drops expired entries** (rewriting the file without them, logged as `TIMED_BAN_EXPIRED`), dedups duplicate SteamIDs (latest line wins), skips malformed lines (content logged), and loads the rest (`ADMIN_BAN_LOADED sid=... remaining_min=...` per timed ban). The table lives in plugin globals, which persist across map changes.
+- At boot the plugin reads the file once, **drops expired entries** (rewriting the file without them, logged as `TIMED_BAN_EXPIRED`; a file holding more than 256 live bans is left untouched and the extra bans are logged as not enforced), dedups duplicate SteamIDs (latest line wins), skips malformed lines (content logged), and loads the rest (`ADMIN_BAN_LOADED sid=... remaining_min=...` per timed ban). The table lives in plugin globals, which persist across map changes.
 - **To lift a ban early: `.unban <steamid>`** removes it from the table at once and from the file on the next frame.
 - Bans are per server: the file is per instance and nothing distributes it. For a fleet-wide ban use the central list (AC admin tools).
 - Only a `STEAM_X:Y:Z` id can be banned. A pending, LAN or bot id is kicked instead, and so is any target when the table already holds 256 live bans; both post an "Admin KICK (...)" embed saying the ban is not enforced.

@@ -331,10 +331,14 @@ def ban(sim, minutes, target=TARGET, flush=True):
 
 
 def join(sim, pid, auth):
-    """Connect pid with auth; return the drop reasons it met."""
+    """Connect pid with auth the usual way round: authorized while still
+    loading (not in game), then put in server. Returns the drop reasons."""
     seat(sim, pid, auth)
+    sim.players[pid]["connected"] = False
     sim.drops.clear()
     sim.call("client_authorized", [pid])
+    sim.run_tasks()
+    sim.players[pid]["connected"] = True
     sim.call("client_putinserver", [pid])
     sim.run_tasks()
     return [reason for who, reason in sim.drops if who == pid]
@@ -396,6 +400,7 @@ def test_ban_embed_claims_no_engine_filter(bans):
     ban(bans, 1440)
     title, body = bans.embeds[-1]
     assert "Admin BAN" in title and "**Duration:** 1 day" in body
+    assert "this server only (KTP - Test 1)" in body
     assert not re.search(r"banid|filter|engine", body, re.I)
 
 
@@ -538,3 +543,112 @@ def test_generation_scenario_fails_with_a_32_bit_compare():
     central_list(m, "2148000001", [(OTHER_SID, 0)])
     central_list(m, "2148000002", [(OTHER_SID, 0), (TARGET_SID, 0)])
     assert join(m, TARGET, TARGET_SID) == []
+
+
+# ---- both join points are needed ----
+
+def test_authorized_before_ingame_is_dropped_at_putinserver(bans):
+    ban(bans, 0)
+    seat(bans, TARGET, TARGET_SID)
+    bans.players[TARGET]["connected"] = False
+    bans.drops.clear()
+    bans.call("client_authorized", [TARGET])
+    bans.run_tasks()                       # fires while loading: nothing to drop yet
+    assert bans.drops == []
+    bans.players[TARGET]["connected"] = True
+    bans.call("client_putinserver", [TARGET])
+    bans.run_tasks()
+    assert bans.drops == [(TARGET, "Banned by admin (permanent)")]
+
+
+def test_pending_steamid_at_putinserver_is_dropped_at_authorize(bans):
+    ban(bans, 0)
+    seat(bans, TARGET, "STEAM_ID_PENDING")
+    bans.drops.clear()
+    bans.call("client_putinserver", [TARGET])
+    bans.run_tasks()
+    assert bans.drops == []
+    bans.players[TARGET]["auth"] = TARGET_SID
+    bans.call("client_authorized", [TARGET])
+    bans.run_tasks()
+    assert bans.drops == [(TARGET, "Banned by admin (permanent)")]
+
+
+def test_drop_reason_never_reads_permanent_for_a_timed_ban(bans):
+    ban(bans, 1)
+    bans.systime += 59
+    assert join(bans, TARGET, TARGET_SID) == ["Banned by admin (1 minute left)"]
+
+
+# ---- the record file is never truncated by the table cap ----
+
+def write_records(sim, rows):
+    sim.files[BANS_FILE] = "".join(f"{sid}|{epoch}|{ADMIN_SID}|t|a\n" for sid, epoch in rows)
+
+
+def record_ids(sim):
+    return [line.split("|")[0] for line in sim.files[BANS_FILE].splitlines() if line]
+
+
+def test_expired_lines_do_not_crowd_out_live_bans(bans):
+    perm = [(f"STEAM_0:0:{10000 + i}", 0) for i in range(250)]
+    stale = [(f"STEAM_0:0:{20000 + i}", bans.systime - 10) for i in range(6)]
+    write_records(bans, perm + stale)
+    for pid, sid in ((TARGET, TARGET_SID), (OTHER, OTHER_SID), (4, "STEAM_0:1:999")):
+        seat(bans, pid, sid)
+        ban(bans, 0, target=pid)       # appended after the expired lines
+    final = restart(bans)
+    assert final.g["g_gameBanCount"] == 253
+    ids = record_ids(final)
+    assert len(ids) == 253 and set(ids) == {sid for sid, _ in perm} | {TARGET_SID, OTHER_SID, "STEAM_0:1:999"}
+    assert join(final, TARGET, TARGET_SID) == ["Banned by admin (permanent)"]
+
+
+def test_a_later_expired_line_still_ends_an_earlier_ban(bans):
+    write_records(bans, [(TARGET_SID, 0), (TARGET_SID, bans.systime - 10)])
+    after = restart(bans)
+    assert join(after, TARGET, TARGET_SID) == []
+    assert record_ids(after) == []
+
+
+def test_overflowing_file_is_left_whole_at_boot(bans):
+    rows = [(f"STEAM_0:0:{30000 + i}", 0) for i in range(300)]
+    write_records(bans, rows)
+    after = restart(bans)
+    assert len(record_ids(after)) == 300
+    assert any("more than 256 live bans" in line for line in after.logs)
+
+
+def test_unban_rewrite_keeps_a_file_over_the_cap(bans):
+    rows = [(f"STEAM_0:0:{30000 + i}", 0) for i in range(300)]
+    write_records(bans, rows)
+    unban(bans, "STEAM_0:0:30005")
+    ids = record_ids(bans)
+    assert len(ids) == 299 and "STEAM_0:0:30005" not in ids
+    assert f"{BANS_FILE}.tmp" not in bans.files
+
+
+def test_join_scenario_fails_without_the_putinserver_check():
+    m = mutated("""	ac_check_join(id);
+
+	// Announce""", """
+	// Announce""")
+    ban(m, 0)
+    assert join(m, TARGET, TARGET_SID) == []
+
+
+def test_pending_scenario_fails_without_the_authorize_check():
+    m = mutated("""public client_authorized(id)
+{
+	ac_check_join(id);
+}""", """public client_authorized(id)
+{
+}""")
+    ban(m, 0)
+    seat(m, TARGET, "STEAM_ID_PENDING")
+    m.call("client_putinserver", [TARGET])
+    m.players[TARGET]["auth"] = TARGET_SID
+    m.drops.clear()
+    m.call("client_authorized", [TARGET])
+    m.run_tasks()
+    assert m.drops == []

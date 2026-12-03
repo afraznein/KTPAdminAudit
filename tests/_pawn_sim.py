@@ -460,6 +460,7 @@ class Sim:
         if name in ("is_user_bot", "is_user_hltv"):
             return self.player(args[0]).get(name[8:], False)
         if name == "is_user_connected":
+            # KTPAMXX answers pPlayer->ingame: false from authorize until putinserver.
             return self.player(args[0]).get("connected", False)
         if name == "get_players":
             ids = [i for i, p in sorted(self.players.items())
@@ -517,6 +518,12 @@ class Sim:
             return 0
         if name == "fclose":
             return 0
+        if name == "rename_file":
+            old, new = str(args[0]), str(args[1])
+            if old not in self.files:
+                return 0
+            self.files[new] = self.files.pop(old)
+            return 1
         if name == "ktp_discord_load_config":
             return 0
         if name == "get_cvar_string":
@@ -542,6 +549,8 @@ class Sim:
             return max(INT32_MIN, min(INT32_MAX, int(m.group()))) if m else 0
         if name == "min":
             return min(args[0], args[1])
+        if name == "max":
+            return max(args[0], args[1])
         if name == "charsmax":
             return 10_000
         if name == "floatround":

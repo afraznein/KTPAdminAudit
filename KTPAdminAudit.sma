@@ -339,9 +339,8 @@ new const g_banDurationNames[][] = { "1 Hour", "1 Day", "1 Week", "Permanent" };
 #define TASK_AC_BAN_POLL 54329        // Central ban list poll
 #define TASK_AC_BAN_DROP 54330        // Drop connected players a new central ban covers
 
-// Timed-ban records are buffered and appended 0.1s later (same pattern as
-// task_flush_banlist) so the fopen/fprintf/fclose never runs on the game
-// thread inside the menu-handler frame — mid-match bans are exactly when a
+// Admin-ban records are buffered and appended 0.1s later so the
+// fopen/fprintf/fclose never runs on the game thread inside the menu-handler frame — mid-match bans are exactly when a
 // consumer-SSD journal stall would hurt.
 #define MAX_PENDING_BAN_RECORDS 4
 new g_pendingBanLines[MAX_PENDING_BAN_RECORDS][192];
@@ -849,9 +848,12 @@ public task_flush_unbans()
 	if (g_pendingUnbanCount <= 0)
 		return;
 
-	new path[192];
+	new path[192], tmpPath[200];
 	get_timed_bans_path(path, charsmax(path));
+	formatex(tmpPath, charsmax(tmpPath), "%s.tmp", path);
 
+	// Streamed through a temp file, so a file of any length is copied whole
+	// apart from the removed lines, and a crash leaves the old file intact.
 	new file = fopen(path, "r");
 	if (!file)
 	{
@@ -859,12 +861,16 @@ public task_flush_unbans()
 		g_pendingUnbanCount = 0;
 		return;
 	}
+	new out = fopen(tmpPath, "w");
+	if (!out)
+	{
+		fclose(file);
+		log_amx("[KTP] WARNING: Could not write %s - unban of %d id(s) not persisted", tmpPath, g_pendingUnbanCount);
+		g_pendingUnbanCount = 0;
+		return;
+	}
 
-	// Same static-buffer approach as load_admin_bans — too big for the
-	// AMX stack, touched only on unban.
-	static keptLines[MAX_TIMED_BANS][192];
 	new keptCount = 0, removedCount = 0;
-	new bool:hitCap = false;
 	new line[192];
 	while (fgets(file, line, charsmax(line)))
 	{
@@ -888,41 +894,25 @@ public task_flush_unbans()
 			removedCount++;
 			continue;
 		}
-		if (keptCount >= MAX_TIMED_BANS)
-		{
-			hitCap = true;
-			continue;   // keep reading: a match further down must still count
-		}
-		copy(keptLines[keptCount], charsmax(keptLines[]), line);
+		fprintf(out, "%s^n", line);
 		keptCount++;
 	}
 	fclose(file);
+	fclose(out);
 
-	if (removedCount == 0)
+	// Nothing matched (no record): the temp copy is identical, so the
+	// original stays and the temp is overwritten next time.
+	if (removedCount > 0)
 	{
-		// Nothing matched (no record) — leave the
-		// file untouched: no needless rewrite, no crash window, and the
-		// cap can't silently prune unrelated bans on a no-op.
-		g_pendingUnbanCount = 0;
-		return;
+		if (!rename_file(tmpPath, path, 1))
+			log_amx("[KTP] WARNING: Could not replace %s - unban not persisted", path);
+		else
+		{
+			for (new i = 0; i < g_pendingUnbanCount; i++)
+				log_amx("[KTP] TIMED_BAN_UNBAN_REMOVED sid=%s", g_pendingUnbanSids[i]);
+			log_amx("[KTP] Ban record file rewritten after unban: kept=%d removed=%d", keptCount, removedCount);
+		}
 	}
-
-	if (hitCap)
-		log_amx("[KTP] WARNING: %s has more than %d timed bans - extra entries dropped AND removed from the file at rewrite", path, MAX_TIMED_BANS);
-
-	// In-place "w" rewrite: same accepted crash window as
-	// load_admin_bans (comment there).
-	new out = fopen(path, "w");
-	if (out)
-	{
-		for (new i = 0; i < keptCount; i++)
-			fprintf(out, "%s^n", keptLines[i]);
-		fclose(out);
-	}
-
-	for (new i = 0; i < g_pendingUnbanCount; i++)
-		log_amx("[KTP] TIMED_BAN_UNBAN_REMOVED sid=%s", g_pendingUnbanSids[i]);
-	log_amx("[KTP] Timed-ban file rewritten after unban: kept=%d removed=%d", keptCount, removedCount);
 	g_pendingUnbanCount = 0;
 }
 
@@ -1325,11 +1315,12 @@ execute_ban(admin_id, target_id, duration)
 			targetName, targetAuth, targetIP,
 			durationStr, reason);
 
-		new description[384];
+		new description[448], server[64];
+		get_cvar_string("hostname", server, charsmax(server));
 		formatex(description, charsmax(description),
-			"**Admin:** %s (`%s`)^n**Target:** %s (`%s`)^n**Duration:** %s%s%s",
+			"**Admin:** %s (`%s`)^n**Target:** %s (`%s`)^n**Duration:** %s%s%s^n**Scope:** this server only (%s)",
 			adminName, adminAuth, targetName, targetAuth, durationStr,
-			reason[0] ? "^n**Reason:** " : "", reason);
+			reason[0] ? "^n**Reason:** " : "", reason, server);
 		ktp_discord_send_embed_audit("<:KTP:1002382703020212245> Admin BAN", description, KTP_DISCORD_COLOR_RED);
 
 		client_print(0, print_chat, "[KTP] %s was banned by admin %s (%s).", targetName, adminName, durationStr);
@@ -1370,8 +1361,8 @@ stock format_duration(minutes, out[], len)
 
 // ===========================================================================
 // Admin-Ban Persistence
-// KTP-ReHLDS refuses banid/removeid/writeid, so the engine holds no bans at
-// all. Every in-game ban appends a record here; boot loads the unexpired ones
+// KTP-ReHLDS refuses banid/removeid (writeid only rewrote an empty banned.cfg),
+// so the engine holds no bans at all. Every in-game ban appends a record here; boot loads the unexpired ones
 // into g_gameBan*, which the join check enforces.
 // Record format (one per line, names last so a '|' in a name can't corrupt
 // the load-bearing fields):
@@ -1506,13 +1497,14 @@ load_admin_bans()
 
 	new file = fopen(path, "r");
 	if (!file)
-		return; // fresh install or no timed bans recorded
+		return; // fresh install or no bans recorded
 
 	// static: too large for the AMX stack; only touched once per boot
 	static sids[MAX_TIMED_BANS][35];
 	static epochs[MAX_TIMED_BANS];
 	static rawLines[MAX_TIMED_BANS][160];
-	new count = 0, malformed = 0;
+	new count = 0, malformed = 0, expired = 0, overflow = 0;
+	new now = get_systime();
 
 	new line[160];
 	while (fgets(file, line, charsmax(line)))
@@ -1556,11 +1548,28 @@ load_admin_bans()
 				break;
 			}
 		}
+
+		// Expired lines are dropped before the cap, so they never crowd out a
+		// live ban; a later expired line still ends an earlier one for its id.
+		if (epoch != 0 && epoch <= now)
+		{
+			expired++;
+			log_amx("[KTP] TIMED_BAN_EXPIRED sid=%s (dropped from %s)", sid, TIMED_BANS_FILE);
+			if (idx != -1)
+			{
+				count--;
+				copy(sids[idx], charsmax(sids[]), sids[count]);
+				epochs[idx] = epochs[count];
+				copy(rawLines[idx], charsmax(rawLines[]), rawLines[count]);
+			}
+			continue;
+		}
+
 		if (idx == -1)
 		{
 			if (count >= MAX_TIMED_BANS)
 			{
-				log_amx("[KTP] WARNING: %s has more than %d timed bans - extra entries dropped AND removed from the file at rewrite", path, MAX_TIMED_BANS);
+				overflow++;
 				continue;
 			}
 			idx = count++;
@@ -1571,20 +1580,9 @@ load_admin_bans()
 	}
 	fclose(file);
 
-	// Track live entries, collect which to keep
-	new now = get_systime();
-	new timed = 0, permanent = 0, expired = 0;
-	static bool:keep[MAX_TIMED_BANS];
+	new timed = 0, permanent = 0;
 	for (new i = 0; i < count; i++)
 	{
-		if (epochs[i] != 0 && epochs[i] <= now)
-		{
-			keep[i] = false;
-			expired++;
-			log_amx("[KTP] TIMED_BAN_EXPIRED sid=%s (dropped from %s)", sids[i], TIMED_BANS_FILE);
-			continue;
-		}
-		keep[i] = true;
 		game_ban_track(sids[i], epochs[i]);
 		if (epochs[i] == 0)
 			permanent++;
@@ -1595,22 +1593,27 @@ load_admin_bans()
 		}
 	}
 
-	// Rewrite without expired/duplicate/malformed lines. In-place "w" rewrite:
-	// a crash between truncate and fclose loses the file — accepted (boot-only,
-	// ms-wide window; the table already holds the bans for this process).
-	new out = fopen(path, "w");
-	if (!out)
+	if (overflow)
 	{
-		log_amx("[KTP] WARNING: Could not rewrite %s - expired entries not pruned", path);
+		// The rewrite holds only what fits in the table, so it would delete the rest.
+		log_amx("[KTP] WARNING: %s has more than %d live bans - %d not enforced this boot; file left as is", path, MAX_TIMED_BANS, overflow);
 	}
-	else
+	else if (expired || malformed)
 	{
-		for (new i = 0; i < count; i++)
+		// In-place "w" rewrite: a crash between truncate and fclose loses the
+		// file — accepted (boot-only, ms-wide window; the table already holds
+		// the bans for this process).
+		new out = fopen(path, "w");
+		if (!out)
 		{
-			if (keep[i])
-				fprintf(out, "%s^n", rawLines[i]);
+			log_amx("[KTP] WARNING: Could not rewrite %s - expired entries not pruned", path);
 		}
-		fclose(out);
+		else
+		{
+			for (new i = 0; i < count; i++)
+				fprintf(out, "%s^n", rawLines[i]);
+			fclose(out);
+		}
 	}
 
 	if (timed || permanent || expired || malformed)
@@ -2772,12 +2775,19 @@ drop_if_banned(id)
 
 	new epoch = g_gameBanEpoch[game_ban_find(auth)];
 	new left[32], dropReason[64];
-	format_duration(epoch == 0 ? 0 : (epoch - get_systime() + 59) / 60, left, charsmax(left));
 	if (epoch == 0)
+	{
+		copy(left, charsmax(left), "permanent");
 		copy(dropReason, charsmax(dropReason), "Banned by admin (permanent)");
+	}
 	else
+	{
+		// At least one minute, so a ban expiring this second never reads "permanent".
+		new remaining = epoch - get_systime();
+		format_duration(max(1, (remaining + 59) / 60), left, charsmax(left));
 		formatex(dropReason, charsmax(dropReason), "Banned by admin (%s left)", left);
-	log_amx("[KTP] ADMIN_BAN_DROPPED '%s' <%s> (%s) %s", name, auth, ip, epoch == 0 ? "permanent" : left);
+	}
+	log_amx("[KTP] ADMIN_BAN_DROPPED '%s' <%s> (%s) %s", name, auth, ip, left);
 	ktp_drop_client(id, dropReason);
 }
 
