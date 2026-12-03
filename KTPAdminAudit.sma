@@ -1,9 +1,9 @@
-/* KTP Admin Audit v2.9.0
+/* KTP Admin Audit v2.10.0
  * Menu-based admin kick/ban/changemap with full audit logging
  *
  * AUTHOR: Nein_
- * VERSION: 2.9.0
- * DATE: 2026-12-02
+ * VERSION: 2.10.0
+ * DATE: 2026-12-03
  * GITHUB: https://github.com/afraznein/KTPAdminAudit
  *
  * ========== OVERVIEW ==========
@@ -31,9 +31,9 @@
  * ========== COMMANDS ==========
  *   .kick [reason]         - Open kick menu (requires ADMIN_KICK flag "c")
  *   .ban  [reason]         - Open ban menu (requires ADMIN_BAN flag "d")
- *   .unban <steamid>       - Lift a ban: removeid + writeid + ban record
- *                            removal (requires ADMIN_BAN flag "d"); refused
- *                            for an id on the central KTP ban list
+ *   .unban <steamid>       - Lift an admin ban: clears it from the ban table
+ *                            and the record file (requires ADMIN_BAN flag "d");
+ *                            refused for an id on the central KTP ban list
  *   .changemap / /changemap - Open map change menu (available to ALL players)
  *   .restart / /restart    - Restart server (requires ADMIN_RCON flag "l")
  *   .quit / /quit          - Shutdown server (requires ADMIN_RCON flag "l")
@@ -55,11 +55,16 @@
  *   discord_channel_id_admin
  *
  * Ban record file: <configsdir>/ktp_timed_bans.ini
- * (engine writeid only saves permanent filters; timed bans are recorded with
- * their unban epoch and re-applied at boot for the remaining time; permanent
- * bans are recorded with epoch 0 so the central list knows they are admin bans)
+ * KTP-ReHLDS refuses banid/removeid, so bans are enforced here: every admin
+ * ban is recorded (unban epoch, 0 = permanent), loaded at boot, and checked at
+ * authorize/putinserver alongside the central list.
  *
  * ========== CHANGELOG ==========
+ * v2.10.0 (2026-12-03) - Admin bans are enforced by this plugin at join, the
+ *   way the central list already was: the engine refuses banid, so .ban had
+ *   been a kick. banid/removeid/writeid calls removed. The central list
+ *   generation is kept as a string, so ids past 2147 no longer overflow it.
+ *
  * v2.9.0 (2026-12-02) - A central ban list this server refuses (incomplete or
  *   capped) posts one Discord embed per distinct refused file; an accepted
  *   list still posts nothing. A capped list is now reported as capped.
@@ -293,7 +298,7 @@ native ktp_drop_client(id, const reason[] = "");
 native ktp_is_match_active();
 
 #define PLUGIN_NAME    "KTP Admin Audit"
-#define PLUGIN_VERSION "2.9.0"
+#define PLUGIN_VERSION "2.10.0"
 #define PLUGIN_AUTHOR  "Nein_"
 
 // Menu action constants
@@ -323,12 +328,11 @@ new const g_banDurationNames[][] = { "1 Hour", "1 Day", "1 Week", "Permanent" };
 // Task IDs: every one lives in this block so a new one cannot reuse a number.
 // remove_task() on a shared ID silently kills the other task.
 #define TASK_VERSION_BASE 5000       // Version message: id + TASK_VERSION_BASE
-#define TASK_AC_DROP_BASE 5100       // Central-ban drop on join: id + TASK_AC_DROP_BASE
+#define TASK_AC_DROP_BASE 5100       // Ban drop on join: id + TASK_AC_DROP_BASE
 #define TASK_CHANGELEVEL 54321       // Changelevel countdown
 #define TASK_CHANGELEVEL_SAFETY 54322 // Changelevel safety fallback
 #define TASK_RESTART 54323            // Delayed server restart
 #define TASK_QUIT 54324               // Delayed server quit
-#define TASK_FLUSH_BANLIST 54325      // Deferred writeid after ban
 #define TASK_RCON_FAIL_FLUSH 54326    // Batched RCON failure summary
 #define TASK_FLUSH_BAN_RECORDS 54327  // Deferred ban record append
 #define TASK_FLUSH_UNBANS 54328       // Deferred ban record removal
@@ -383,19 +387,20 @@ new Float:g_confirmTime[33];
 #define MAX_REASON_LEN 63
 new g_menuReason[33][MAX_REASON_LEN + 1];
 
-// Admin ban records — engine writeid only saves permanent filters (banTime==0),
-// so a timed banid evaporates at the nightly restart. Every in-game ban is
-// recorded: timed ones with their unban epoch (re-applied at boot), permanent
-// ones with epoch 0 (banned.cfg carries those; the record is what tells a
-// central-list revocation that an admin banned the id too).
+// Admin ban records. The engine refuses banid, so this file and the table
+// below are the only place an in-game ban exists; the join check enforces them.
 #define TIMED_BANS_FILE "ktp_timed_bans.ini"
 #define MAX_TIMED_BANS 256
 
-// In-game bans known this process, from the record file at boot plus every
-// ban since. Epoch 0 = permanent.
+// Admin bans this process enforces: the record file at boot plus every ban
+// since. Epoch 0 = permanent.
 new g_gameBanSid[MAX_TIMED_BANS][35];
 new g_gameBanEpoch[MAX_TIMED_BANS];
 new g_gameBanCount = 0;
+
+#define BAN_NONE    0
+#define BAN_CENTRAL 1
+#define BAN_ADMIN   2
 
 #define AC_BANS_FILE "ktp_ac_bans.ini"
 #define MAX_AC_BANS 256
@@ -404,14 +409,13 @@ new g_gameBanCount = 0;
 new g_acApplied[MAX_AC_BANS][35];
 new g_acAppliedEpoch[MAX_AC_BANS];   // 0 = permanent
 new g_acAppliedCount = 0;
-// Generation from the list header. -1 means "nothing applied yet", which is
-// distinct from generation 0 (an empty-but-valid list).
-new g_acGeneration = -1;
+// Generation from the list header, kept as text: it is MAX(id) * 1000000 plus a
+// count, which outgrows a 32-bit cell. Empty means nothing applied yet.
+new g_acGeneration[24];
 // Key of the last refusal posted to Discord; cleared when a list is accepted.
 new g_acRefusalPosted[64];
 
-new bool:g_writeidPending = false;
-new bool:g_timedBansReapplied = false; // globals persist across map changes — latches reapply to once per boot
+new bool:g_adminBansLoaded = false; // globals persist across map changes — latches the load to once per boot
 
 // RCON failure batching — the Discord relay has no queue and failed-rcon
 // storms can hit 60/min (over Discord limits), so failures accumulate per
@@ -518,19 +522,15 @@ public plugin_cfg()
 		task_flush_ban_records();
 	if (g_pendingUnbanCount > 0)
 		task_flush_unbans();
-	if (g_writeidPending)
-		task_flush_banlist();
 
 	g_rconCmdPending[0] = EOS;
 	g_ownControlPending[0] = EOS;
 
-	// Re-apply persisted admin bans once per boot (latch survives map changes).
-	// Before the central list: its banid must land last so it wins, and its
-	// revocation check needs the admin-ban record loaded.
-	if (!g_timedBansReapplied)
+	// Load persisted admin bans once per boot; the table itself survives map changes.
+	if (!g_adminBansLoaded)
 	{
-		g_timedBansReapplied = true;
-		reapply_timed_bans();
+		g_adminBansLoaded = true;
+		load_admin_bans();
 	}
 
 	// Central ban list: apply on every map (plugin_cfg runs per map in extension
@@ -542,16 +542,16 @@ public plugin_cfg()
 	set_task(AC_BANS_POLL_SECONDS, "task_ac_ban_poll", TASK_AC_BAN_POLL, _, _, "b");
 }
 
-// A player who stayed connected across a map change, or whose ban landed
-// while they were loading, never meets the engine's connect-time filter.
-// Checked at both points: the SteamID may still be pending at putinserver.
+// The only ban enforcement on this engine: it refuses banid, so nothing
+// filters a banned id at connect. Checked at both points because the SteamID
+// may still be pending at putinserver.
 ac_check_join(id)
 {
 	if (is_user_bot(id) || is_user_hltv(id))
 		return;
 	new auth[35];
 	get_user_authid(id, auth, charsmax(auth));
-	if (ac_is_applied(auth) && !task_exists(id + TASK_AC_DROP_BASE))
+	if (ban_source(auth) != BAN_NONE && !task_exists(id + TASK_AC_DROP_BASE))
 		set_task(0.5, "task_ac_drop_player", id + TASK_AC_DROP_BASE);
 }
 
@@ -688,13 +688,12 @@ public cmd_ban(id)
 
 // ===========================================================================
 // Unban Command
-// removeid alone is not enough: writeid persists the removal for permanent
-// filters, and the timed-ban file line must go too or the next boot's
-// reapply silently re-bans (the manual-removeid trap).
+// Both the table entry and the record line must go, or the next boot reloads
+// the ban.
 // ===========================================================================
 
 // STEAM_X:Y:Z — X and Y single digits, Z one or more digits. Deliberately
-// strict: exotic shapes can be removeid'd from the console by hand.
+// strict: a record line or list entry of any other shape is refused.
 stock bool:is_all_digits(const s[])
 {
 	if (!s[0]) return false;
@@ -769,11 +768,8 @@ public cmd_unban(id)
 	new args[96];
 	read_command_args(args, charsmax(args));
 
-	// Strict STEAM_X:Y:Z shape — nothing else may reach server_cmd. The
-	// command buffer splits on ';' outside quotes, so a loose prefix check
-	// would let an ADMIN_BAN admin smuggle ADMIN_RCON-tier commands
-	// (`.unban STEAM_0:0:1;quit`) past both the privilege gate and the
-	// audit trail; an unmatched '"' could swallow adjacent buffered cmds.
+	// Strict STEAM_X:Y:Z shape: the id is written into the record file and
+	// the audit trail, and a '|' or newline would corrupt the record format.
 	if (!is_valid_steamid_shape(args))
 	{
 		client_print(id, print_chat, "[KTP] Usage: .unban STEAM_0:X:Y");
@@ -793,23 +789,21 @@ public cmd_unban(id)
 		return PLUGIN_HANDLED;
 	}
 
-	// In-memory filter now; writeid (persists the removal of permanent
-	// filters) rides the same deferred task the ban path uses — engine ban
-	// files are disk I/O too. The timed-ban file line goes via the deferred
-	// rewrite.
-	server_cmd("removeid %s", args);
-	server_exec();
-	schedule_writeid();
-	queue_timed_ban_removal(args);
+	new bool:hadBan = game_ban_active(args);
 	game_ban_untrack(args);
+	queue_timed_ban_removal(args);
 
-	client_print(id, print_chat, "[KTP] Unbanned %s (filter removed; persisted-record removal queued).", args);
-	log_amx("[KTP] UNBAN target=%s admin='%s' admin_steamid=%s", args, adminName, adminAuth);
+	if (hadBan)
+		client_print(id, print_chat, "[KTP] Unbanned %s.", args);
+	else
+		client_print(id, print_chat, "[KTP] %s had no active admin ban here; any stale record is cleared.", args);
+	log_amx("[KTP] UNBAN target=%s admin='%s' admin_steamid=%s had_ban=%d", args, adminName, adminAuth, hadBan);
 
 	new description[256];
 	formatex(description, charsmax(description),
-		"**Admin:** %s (`%s`)^n**Target:** `%s`^n**Action:** removeid + writeid + timed-ban record removal",
-		adminName, adminAuth, args);
+		"**Admin:** %s (`%s`)^n**Target:** `%s`^n**Action:** %s",
+		adminName, adminAuth, args,
+		hadBan ? "admin ban lifted on this server" : "no active admin ban on this server; record cleared");
 	ktp_discord_send_embed_audit("<:KTP:1002382703020212245> Admin UNBAN", description, KTP_DISCORD_COLOR_ORANGE);
 
 	return PLUGIN_HANDLED;
@@ -866,7 +860,7 @@ public task_flush_unbans()
 		return;
 	}
 
-	// Same static-buffer approach as reapply_timed_bans — too big for the
+	// Same static-buffer approach as load_admin_bans — too big for the
 	// AMX stack, touched only on unban.
 	static keptLines[MAX_TIMED_BANS][192];
 	new keptCount = 0, removedCount = 0;
@@ -906,7 +900,7 @@ public task_flush_unbans()
 
 	if (removedCount == 0)
 	{
-		// Nothing matched (permanent-only ban, or no record) — leave the
+		// Nothing matched (no record) — leave the
 		// file untouched: no needless rewrite, no crash window, and the
 		// cap can't silently prune unrelated bans on a no-op.
 		g_pendingUnbanCount = 0;
@@ -916,8 +910,8 @@ public task_flush_unbans()
 	if (hitCap)
 		log_amx("[KTP] WARNING: %s has more than %d timed bans - extra entries dropped AND removed from the file at rewrite", path, MAX_TIMED_BANS);
 
-	// In-place "w" rewrite: same accepted boot/crash window as
-	// reapply_timed_bans (comment there).
+	// In-place "w" rewrite: same accepted crash window as
+	// load_admin_bans (comment there).
 	new out = fopen(path, "w");
 	if (out)
 	{
@@ -1293,54 +1287,35 @@ execute_ban(admin_id, target_id, duration)
 	get_user_ip(target_id, targetIP, charsmax(targetIP), 1);
 
 	new durationStr[32];
-	if (duration == 0)
-	{
-		copy(durationStr, charsmax(durationStr), "permanent");
-	}
-	else if (duration < 60)
-	{
-		formatex(durationStr, charsmax(durationStr), "%d minute%s", duration, duration == 1 ? "" : "s");
-	}
-	else if (duration < 1440)
-	{
-		new hours = duration / 60;
-		formatex(durationStr, charsmax(durationStr), "%d hour%s", hours, hours == 1 ? "" : "s");
-	}
-	else if (duration < 10080)
-	{
-		new days = duration / 1440;
-		formatex(durationStr, charsmax(durationStr), "%d day%s", days, days == 1 ? "" : "s");
-	}
-	else
-	{
-		// Weeks tier so the log/embed/chat wording matches the menu label
-		// ("1 Week" used to log as "7 days")
-		new weeks = duration / 10080;
-		formatex(durationStr, charsmax(durationStr), "%d week%s", weeks, weeks == 1 ? "" : "s");
-	}
+	format_duration(duration, durationStr, charsmax(durationStr));
 
 	new reason[MAX_REASON_LEN + 1];
 	copy(reason, charsmax(reason), g_menuReason[admin_id]);
 
-	// Check SteamID validity before logging/notifying — determines ban vs kick-only
-	new bool:invalidSteamId = (equal(targetAuth, "STEAM_ID_PENDING") || equal(targetAuth, "STEAM_ID_LAN") || equal(targetAuth, "BOT") || !targetAuth[0]);
+	// Only a STEAM_X:Y:Z id can be recorded and matched at join; anything else
+	// (pending, LAN, bot) is a kick.
+	new bool:invalidSteamId = !is_valid_steamid_shape(targetAuth);
+	new epoch = duration > 0 ? get_systime() + duration * 60 : 0;
+	new bool:tableFull = (!invalidSteamId && !game_ban_track(targetAuth, epoch));
 
-	if (invalidSteamId)
+	if (invalidSteamId || tableFull)
 	{
-		// Kick-only path — ban cannot be persisted with this SteamID
-		log_amx("[KTP] KICK (invalid SteamID): Admin '%s' <%s> (%s) kicked '%s' <%s> (%s) reason='%s' — ban not persistent",
-			adminName, adminAuth, adminIP,
+		new why[48];
+		copy(why, charsmax(why), invalidSteamId ? "invalid SteamID" : "admin ban table full");
+		log_amx("[KTP] KICK (%s): Admin '%s' <%s> (%s) kicked '%s' <%s> (%s) reason='%s' — ban not enforced",
+			why, adminName, adminAuth, adminIP,
 			targetName, targetAuth, targetIP, reason);
 
-		new description[384];
+		new description[384], title[96];
 		formatex(description, charsmax(description),
-			"**Admin:** %s (`%s`)^n**Target:** %s (`%s`)%s%s^n**Note:** Invalid SteamID — kick only, ban not persistent",
+			"**Admin:** %s (`%s`)^n**Target:** %s (`%s`)%s%s^n**Note:** %s — kick only, ban not enforced",
 			adminName, adminAuth, targetName, targetAuth,
-			reason[0] ? "^n**Reason:** " : "", reason);
-		ktp_discord_send_embed_audit("<:KTP:1002382703020212245> Admin KICK (invalid SteamID)", description, KTP_DISCORD_COLOR_ORANGE);
+			reason[0] ? "^n**Reason:** " : "", reason, why);
+		formatex(title, charsmax(title), "<:KTP:1002382703020212245> Admin KICK (%s)", why);
+		ktp_discord_send_embed_audit(title, description, KTP_DISCORD_COLOR_ORANGE);
 
-		client_print(0, print_chat, "[KTP] %s was kicked by admin %s (ban failed: invalid SteamID).", targetName, adminName);
-		client_print(admin_id, print_chat, "[KTP] Warning: SteamID '%s' is not persistent. Player kicked but ban will not hold.", targetAuth);
+		client_print(0, print_chat, "[KTP] %s was kicked by admin %s (ban failed: %s).", targetName, adminName, why);
+		client_print(admin_id, print_chat, "[KTP] Warning: %s. Player kicked but the ban will not hold.", why);
 	}
 	else
 	{
@@ -1359,33 +1334,15 @@ execute_ban(admin_id, target_id, duration)
 
 		client_print(0, print_chat, "[KTP] %s was banned by admin %s (%s).", targetName, adminName, durationStr);
 
-		// Execute the ban using SteamID (without kick - kick command is blocked)
-		// banid adds to in-memory ban list; server_exec flushes immediately so ban
-		// is active before the player is dropped. Deferred writeid saves to disk.
-		// A central ban already covers the id: a timed banid here would replace
-		// its filter and let it expire. Record the admin ban, leave the filter.
-		if (ac_is_applied(targetAuth))
-		{
-			log_amx("[KTP] BAN: %s is on the central ban list - engine filter left as is", targetAuth);
-		}
-		else
-		{
-			server_cmd("banid %d %s", duration, targetAuth);
-			server_exec();
-			schedule_writeid();
-		}
-
-		// writeid only persists permanent filters — timed bans are re-applied
-		// from this record at boot; permanent ones are recorded too so a
-		// central-list revocation knows an admin banned the id.
-		record_timed_ban(targetAuth, targetName, adminAuth, adminName, duration);
-		game_ban_track(targetAuth, duration > 0 ? get_systime() + duration * 60 : 0);
+		// The table entry (tracked above) is what the join check enforces; the
+		// record carries it across restarts.
+		record_timed_ban(targetAuth, targetName, adminAuth, adminName, epoch);
 	}
 
 	// Drop the client using ReHLDS DropClient API (bypasses blocked kick command)
 	// A kick-only drop must never claim a ban duration
 	new banReason[128];
-	if (invalidSteamId)
+	if (invalidSteamId || tableFull)
 		copy(banReason, charsmax(banReason), "Kicked by admin");
 	else
 		formatex(banReason, charsmax(banReason), "Banned by admin (%s)", durationStr);
@@ -1396,29 +1353,26 @@ execute_ban(admin_id, target_id, duration)
 	g_menuAction[admin_id] = ACTION_NONE;
 }
 
-// Deferred ban file flush — avoids blocking menu handler with disk I/O.
-// The flag outlives a map change, which clears the task; plugin_cfg flushes it.
-schedule_writeid()
+stock format_duration(minutes, out[], len)
 {
-	g_writeidPending = true;
-	remove_task(TASK_FLUSH_BANLIST);
-	set_task(0.1, "task_flush_banlist", TASK_FLUSH_BANLIST);
-}
-
-public task_flush_banlist()
-{
-	g_writeidPending = false;
-	server_cmd("writeid");
-	server_exec();
+	if (minutes == 0)
+		copy(out, len, "permanent");
+	else if (minutes < 60)
+		formatex(out, len, "%d minute%s", minutes, minutes == 1 ? "" : "s");
+	else if (minutes < 1440)
+		formatex(out, len, "%d hour%s", minutes / 60, minutes / 60 == 1 ? "" : "s");
+	else if (minutes < 10080)
+		formatex(out, len, "%d day%s", minutes / 1440, minutes / 1440 == 1 ? "" : "s");
+	else
+		// weeks tier so "1 Week" in the menu does not log as "7 days"
+		formatex(out, len, "%d week%s", minutes / 10080, minutes / 10080 == 1 ? "" : "s");
 }
 
 // ===========================================================================
-// Timed-Ban Persistence
-// The engine's SV_WriteId_f writes only permanent filters (banTime==0), so a
-// timed banid silently dies at the nightly restart. We own persistence: every
-// in-game ban appends a record here; boot re-applies the remaining minutes of
-// timed ones. Permanent bans are recorded with epoch 0 and not re-applied
-// (banned.cfg holds them); the record marks them as admin bans.
+// Admin-Ban Persistence
+// KTP-ReHLDS refuses banid/removeid/writeid, so the engine holds no bans at
+// all. Every in-game ban appends a record here; boot loads the unexpired ones
+// into g_gameBan*, which the join check enforces.
 // Record format (one per line, names last so a '|' in a name can't corrupt
 // the load-bearing fields):
 //   steamid|unban_epoch|admin_steamid|target_name|admin_name
@@ -1439,20 +1393,42 @@ game_ban_find(const sid[])
 	return -1;
 }
 
-game_ban_track(const sid[], epoch)
+bool:game_ban_active(const sid[])
+{
+	new idx = game_ban_find(sid);
+	return (idx != -1 && (g_gameBanEpoch[idx] == 0 || g_gameBanEpoch[idx] > get_systime()));
+}
+
+// False when the table is full of live bans: the caller must not report a ban.
+bool:game_ban_track(const sid[], epoch)
 {
 	new idx = game_ban_find(sid);
 	if (idx == -1)
 	{
 		if (g_gameBanCount >= MAX_TIMED_BANS)
 		{
-			log_amx("[KTP] WARNING: admin-ban table full - %s not tracked; a central-list revocation could lift it", sid);
-			return;
+			// Expired entries stay until the next boot prunes them; reuse one.
+			new now = get_systime();
+			for (new i = 0; i < g_gameBanCount; i++)
+			{
+				if (g_gameBanEpoch[i] != 0 && g_gameBanEpoch[i] <= now)
+				{
+					idx = i;
+					break;
+				}
+			}
+			if (idx == -1)
+			{
+				log_amx("[KTP] WARNING: admin-ban table full (%d live bans) - %s not banned", MAX_TIMED_BANS, sid);
+				return false;
+			}
 		}
-		idx = g_gameBanCount++;
+		else
+			idx = g_gameBanCount++;
 		copy(g_gameBanSid[idx], charsmax(g_gameBanSid[]), sid);
 	}
 	g_gameBanEpoch[idx] = epoch;
+	return true;
 }
 
 game_ban_untrack(const sid[])
@@ -1468,7 +1444,7 @@ game_ban_untrack(const sid[])
 	}
 }
 
-record_timed_ban(const targetAuth[], const targetName[], const adminAuth[], const adminName[], durationMin)
+record_timed_ban(const targetAuth[], const targetName[], const adminAuth[], const adminName[], epoch)
 {
 	// Chronology: a re-ban supersedes any same-sid pending unban removal.
 	for (new i = 0; i < g_pendingUnbanCount; i++)
@@ -1491,7 +1467,7 @@ record_timed_ban(const targetAuth[], const targetName[], const adminAuth[], cons
 
 	formatex(g_pendingBanLines[g_pendingBanLineCount], charsmax(g_pendingBanLines[]),
 		"%s|%d|%s|%s|%s",
-		targetAuth, durationMin > 0 ? get_systime() + durationMin * 60 : 0, adminAuth, targetName, adminName);
+		targetAuth, epoch, adminAuth, targetName, adminName);
 	g_pendingBanLineCount++;
 
 	remove_task(TASK_FLUSH_BAN_RECORDS);
@@ -1509,7 +1485,7 @@ public task_flush_ban_records()
 	new file = fopen(path, "a");
 	if (!file)
 	{
-		log_amx("[KTP] WARNING: Could not open %s - %d timed ban record(s) will not survive a restart",
+		log_amx("[KTP] WARNING: Could not open %s - %d admin ban record(s) will not survive a restart",
 			path, g_pendingBanLineCount);
 		g_pendingBanLineCount = 0;
 		return;
@@ -1521,10 +1497,9 @@ public task_flush_ban_records()
 	g_pendingBanLineCount = 0;
 }
 
-// Boot-time re-apply: read records, drop expired ones (rewrite the file
-// without them), banid the remainder. Duplicate steamids: latest line wins.
-// No writeid — re-application every boot carries the persistence.
-reapply_timed_bans()
+// Boot-time load: read records, drop expired ones (rewrite the file without
+// them), track the remainder. Duplicate steamids: latest line wins.
+load_admin_bans()
 {
 	new path[192];
 	get_timed_bans_path(path, charsmax(path));
@@ -1559,7 +1534,7 @@ reapply_timed_bans()
 			if (pipe2 > 0)
 				copy(epochStr, min(pipe2, charsmax(epochStr)), line[epochStart]);
 			// epoch 0 is a permanent ban, so a missing or non-numeric field must
-			// not read as one. The sid reaches server_cmd: strict shape only.
+			// not read as one.
 			ok = (is_all_digits(epochStr) && is_valid_steamid_shape(sid));
 			if (ok)
 				epoch = str_to_num(epochStr);
@@ -1596,20 +1571,13 @@ reapply_timed_bans()
 	}
 	fclose(file);
 
-	// Apply live entries, collect which to keep
+	// Track live entries, collect which to keep
 	new now = get_systime();
-	new applied = 0, expired = 0;
+	new timed = 0, permanent = 0, expired = 0;
 	static bool:keep[MAX_TIMED_BANS];
 	for (new i = 0; i < count; i++)
 	{
-		if (epochs[i] == 0)
-		{
-			keep[i] = true;
-			game_ban_track(sids[i], 0);
-			continue;
-		}
-		new remaining = epochs[i] - now;
-		if (remaining <= 0)
+		if (epochs[i] != 0 && epochs[i] <= now)
 		{
 			keep[i] = false;
 			expired++;
@@ -1617,20 +1585,19 @@ reapply_timed_bans()
 			continue;
 		}
 		keep[i] = true;
-		new remainingMin = (remaining + 59) / 60; // round up — never under-ban
-		server_cmd("banid %d %s", remainingMin, sids[i]);
-		log_amx("[KTP] TIMED_BAN_REAPPLY sid=%s remaining_min=%d", sids[i], remainingMin);
 		game_ban_track(sids[i], epochs[i]);
-		applied++;
+		if (epochs[i] == 0)
+			permanent++;
+		else
+		{
+			timed++;
+			log_amx("[KTP] ADMIN_BAN_LOADED sid=%s remaining_min=%d", sids[i], (epochs[i] - now + 59) / 60);
+		}
 	}
-	// No server_exec() — the buffered banids flush on the next engine frame,
-	// long before any client can finish connecting at boot. The central list
-	// queues behind them, so it lands last.
 
 	// Rewrite without expired/duplicate/malformed lines. In-place "w" rewrite:
 	// a crash between truncate and fclose loses the file — accepted (boot-only,
-	// ms-wide window, bans also live in the engine's in-memory list until the
-	// next stop).
+	// ms-wide window; the table already holds the bans for this process).
 	new out = fopen(path, "w");
 	if (!out)
 	{
@@ -1646,8 +1613,8 @@ reapply_timed_bans()
 		fclose(out);
 	}
 
-	if (applied || expired || malformed)
-		log_amx("[KTP] Timed-ban persistence: %d re-applied, %d expired, %d malformed", applied, expired, malformed);
+	if (timed || permanent || expired || malformed)
+		log_amx("[KTP] Admin bans loaded: %d timed, %d permanent, %d expired, %d malformed", timed, permanent, expired, malformed);
 }
 
 // ===========================================================================
@@ -2541,15 +2508,11 @@ public task_changelevel_safety()
 // The AC API renders the FULL active ban list to <configsdir>/ktp_ac_bans.ini and
 // the file distributor pushes it to every instance. This applies it.
 //
-// Why a plugin and not banned.cfg: the engine OWNS banned.cfg via writeid, so a
-// distributed copy fights the engine's own rewrites. The failure lands on UNBAN —
-// an instance holding a stale in-memory entry re-persists it on the next writeid,
-// silently re-banning one person on one box. Only a game-side actor can removeid,
-// which is what makes a revocation actually propagate.
-//
-// We remove ONLY what we applied. g_acApplied is the record of that. An id an
-// admin also banned in-game (g_gameBan*) keeps the admin's ban when the central
-// entry is revoked, and an in-game .unban cannot lift a central ban.
+// KTP-ReHLDS refuses banid, so the list is enforced here, at join and by
+// dropping anyone already connected when an entry is added. g_acApplied is the
+// active set. Admin bans live in g_gameBan*, a separate table, so a central entry
+// lapsing or being revoked never touches one; an in-game .unban cannot lift a
+// central ban.
 // ─────────────────────────────────────────────────────────────────────────────
 get_ac_bans_path(path[], len)
 {
@@ -2559,13 +2522,20 @@ get_ac_bans_path(path[], len)
 }
 
 // Header line: "; version=1 generation=<n> rows=<n> rendered_utc=..."
-// Returns the generation, or -1 when the line carries none.
-parse_ac_header_generation(const line[])
+// Copies the generation's digits into out (empty when the line carries none).
+// Never str_to_num: the value is 64-bit and a 32-bit read saturates, which makes
+// every later list look unchanged.
+parse_ac_header_generation(const line[], out[], len)
 {
+	out[0] = EOS;
 	new pos = contain(line, "generation=");
 	if (pos < 0)
-		return -1;
-	return str_to_num(line[pos + 11]);
+		return;
+	pos += 11;
+	new n = 0;
+	while (n < len && isdigit(line[pos + n]))
+		n++;
+	copy(out, n, line[pos]);
 }
 
 // Terminator: "; END rows=<n> generation=<n>". Its ABSENCE is the whole point —
@@ -2593,7 +2563,7 @@ bool:ac_is_applied(const sid[])
 // Refusals only: the AC API audits every central-list change, but it cannot see
 // this instance keep its old list. Posted once per distinct refused file, since
 // the poll re-reads the same file every minute.
-bool:ac_banlist_accepted(generation, parsed, declared, bool:capped)
+bool:ac_banlist_accepted(const generation[], parsed, declared, bool:capped)
 {
 	new outcome[16];
 	// Capped first: the read stops at the cap, so a capped file never reaches its
@@ -2619,7 +2589,7 @@ bool:ac_banlist_accepted(generation, parsed, declared, bool:capped)
 	}
 
 	new key[64];
-	formatex(key, charsmax(key), "%s %d %d %d", outcome, generation, parsed, declared);
+	formatex(key, charsmax(key), "%s %s %d %d", outcome, generation, parsed, declared);
 	if (equal(key, g_acRefusalPosted))
 		return false;
 	copy(g_acRefusalPosted, charsmax(g_acRefusalPosted), key);
@@ -2633,8 +2603,8 @@ bool:ac_banlist_accepted(generation, parsed, declared, bool:capped)
 	else
 		formatex(detail, charsmax(detail), "%d rows read, %d declared", parsed, declared);
 	formatex(description, charsmax(description),
-		"**Server:** %s^n**Action:** apply central ban list generation %d^n**Outcome:** %s (%s); kept the previous list (%d entries)^n**Acting admin:** not carried in the list file; see the AC API audit for generation %d",
-		server, generation, outcome, detail, g_acAppliedCount, generation);
+		"**Server:** %s^n**Action:** apply central ban list generation %s^n**Outcome:** %s (%s); kept the previous list (%d entries)^n**Acting admin:** not carried in the list file; see the AC API audit for generation %s",
+		server, generation[0] ? generation : "(none)", outcome, detail, g_acAppliedCount, generation[0] ? generation : "(none)");
 	ktp_discord_send_embed_audit("<:KTP:1002382703020212245> Central Ban List REFUSED", description, KTP_DISCORD_COLOR_RED);
 	return false;
 }
@@ -2656,7 +2626,8 @@ refresh_ac_ban_list(bool:force)
 
 	static sids[MAX_AC_BANS][35];
 	static epochs[MAX_AC_BANS];
-	new count = 0, malformed = 0, generation = -1, endRows = -1;
+	new count = 0, malformed = 0, endRows = -1;
+	new generation[24];
 	new bool:capped = false;
 
 	new line[192];
@@ -2667,8 +2638,8 @@ refresh_ac_ban_list(bool:force)
 			continue;
 		if (line[0] == ';' || line[0] == '#')
 		{
-			if (generation < 0)
-				generation = parse_ac_header_generation(line);
+			if (!generation[0])
+				parse_ac_header_generation(line, generation, charsmax(generation));
 			new e = parse_ac_end_rows(line);
 			if (e >= 0)
 				endRows = e;
@@ -2693,7 +2664,7 @@ refresh_ac_ban_list(bool:force)
 			copy(epochStr, charsmax(epochStr), line[epochStart]);
 		epoch = str_to_num(epochStr);
 
-		// The sid reaches server_cmd: strict shape only.
+		// Strict shape: only a real SteamID can ever match at join.
 		if (!is_valid_steamid_shape(sid))
 		{
 			malformed++;
@@ -2713,36 +2684,24 @@ refresh_ac_ban_list(bool:force)
 
 	if (!ac_banlist_accepted(generation, count, endRows, capped))
 		return;
-	if (!force && generation >= 0 && generation == g_acGeneration)
+	if (!force && generation[0] && equal(generation, g_acGeneration))
 		return;   // unchanged; the common path, and it costs one read
 
-	// Apply additions. banid with 0 is permanent; a timed entry converts the absolute
-	// epoch to minutes REMAINING at this instant — which is why the list carries an
-	// instant and not a duration.
+	// Counted against the previous set before it is replaced: an addition gates the
+	// drop sweep below, a removal is only logged.
 	new now = get_systime();
 	new added = 0, removed = 0, skippedExpired = 0;
 	for (new i = 0; i < count; i++)
 	{
 		if (epochs[i] > 0 && epochs[i] <= now)
-		{
 			skippedExpired++;
-			continue;
-		}
-		if (ac_is_applied(sids[i]))
-			continue;
-		new minutes = 0;
-		if (epochs[i] > 0)
-			minutes = (epochs[i] - now + 59) / 60;   // round up — never under-ban
-		server_cmd("banid %d %s", minutes, sids[i]);
-		added++;
+		else if (!ac_is_applied(sids[i]))
+			added++;
 	}
-
-	// Remove what WE applied and the list no longer carries. If an admin also banned
-	// the id in-game, put the admin's ban back instead: the central banid replaced
-	// it in the engine's filter.
-	new restored = 0;
 	for (new i = 0; i < g_acAppliedCount; i++)
 	{
+		if (g_acAppliedEpoch[i] != 0 && g_acAppliedEpoch[i] <= now)
+			continue;
 		new bool:stillListed = false;
 		for (new j = 0; j < count; j++)
 		{
@@ -2752,33 +2711,12 @@ refresh_ac_ban_list(bool:force)
 				break;
 			}
 		}
-		if (stillListed)
-			continue;
-
-		new gi = game_ban_find(g_acApplied[i]);
-		if (gi != -1 && (g_gameBanEpoch[gi] == 0 || g_gameBanEpoch[gi] > now))
-		{
-			new minutes = 0;
-			if (g_gameBanEpoch[gi] > 0)
-				minutes = (g_gameBanEpoch[gi] - now + 59) / 60;
-			server_cmd("banid %d %s", minutes, g_acApplied[i]);
-			log_amx("[KTP] AC_BANLIST_REVOKED_KEPT_ADMIN_BAN sid=%s minutes=%d", g_acApplied[i], minutes);
-			restored++;
-			continue;
-		}
-		server_cmd("removeid %s", g_acApplied[i]);
-		removed++;
+		if (!stillListed)
+			removed++;
 	}
-	if (added || removed || restored)
-		server_exec();
 
-	// removeid only edits memory. writeid persists it, or an AC ban an earlier
-	// writeid saved to banned.cfg comes back at the next boot, where nothing
-	// lifts it again.
-	if (removed || restored)
-		schedule_writeid();
-
-	// Rebuild the applied set from what the list actually holds now.
+	// An entry is an absolute unban instant: one already past is left out, and one
+	// that passes later stops counting in ac_is_applied.
 	g_acAppliedCount = 0;
 	for (new i = 0; i < count && g_acAppliedCount < MAX_AC_BANS; i++)
 	{
@@ -2788,34 +2726,59 @@ refresh_ac_ban_list(bool:force)
 		g_acAppliedEpoch[g_acAppliedCount] = epochs[i];
 		g_acAppliedCount++;
 	}
-	g_acGeneration = generation;
+	copy(g_acGeneration, charsmax(g_acGeneration), generation);
 
-	// banid filters new connections only; drop anyone already on the server.
+	// Drop anyone already on the server whom a new entry covers.
 	if (added)
 	{
 		remove_task(TASK_AC_BAN_DROP);
 		set_task(0.5, "task_ac_ban_drop", TASK_AC_BAN_DROP);
 	}
 
-	log_amx("[KTP] AC_BANLIST_APPLIED generation=%d active=%d added=%d removed=%d kept_admin=%d expired=%d malformed=%d",
-		generation, g_acAppliedCount, added, removed, restored, skippedExpired, malformed);
+	log_amx("[KTP] AC_BANLIST_APPLIED generation=%s active=%d added=%d removed=%d expired=%d malformed=%d",
+		generation[0] ? generation : "(none)", g_acAppliedCount, added, removed, skippedExpired, malformed);
 }
 
-ac_drop_if_listed(id)
+// The central list first: it is the one an in-game .unban cannot lift.
+ban_source(const sid[])
+{
+	if (ac_is_applied(sid))
+		return BAN_CENTRAL;
+	if (game_ban_active(sid))
+		return BAN_ADMIN;
+	return BAN_NONE;
+}
+
+drop_if_banned(id)
 {
 	if (!is_user_connected(id) || is_user_bot(id) || is_user_hltv(id))
 		return;
 
 	new auth[35];
 	get_user_authid(id, auth, charsmax(auth));
-	if (!ac_is_applied(auth))
+	new source = ban_source(auth);
+	if (source == BAN_NONE)
 		return;
 
 	new name[32], ip[22];
 	get_user_name(id, name, charsmax(name));
 	get_user_ip(id, ip, charsmax(ip), 1);
-	log_amx("[KTP] AC_BANLIST_DROPPED '%s' <%s> (%s)", name, auth, ip);
-	ktp_drop_client(id, "Banned (KTP central ban list)");
+	if (source == BAN_CENTRAL)
+	{
+		log_amx("[KTP] AC_BANLIST_DROPPED '%s' <%s> (%s)", name, auth, ip);
+		ktp_drop_client(id, "Banned (KTP central ban list)");
+		return;
+	}
+
+	new epoch = g_gameBanEpoch[game_ban_find(auth)];
+	new left[32], dropReason[64];
+	format_duration(epoch == 0 ? 0 : (epoch - get_systime() + 59) / 60, left, charsmax(left));
+	if (epoch == 0)
+		copy(dropReason, charsmax(dropReason), "Banned by admin (permanent)");
+	else
+		formatex(dropReason, charsmax(dropReason), "Banned by admin (%s left)", left);
+	log_amx("[KTP] ADMIN_BAN_DROPPED '%s' <%s> (%s) %s", name, auth, ip, epoch == 0 ? "permanent" : left);
+	ktp_drop_client(id, dropReason);
 }
 
 public task_ac_ban_drop()
@@ -2823,10 +2786,10 @@ public task_ac_ban_drop()
 	new players[32], num;
 	get_players(players, num, "ch");
 	for (new i = 0; i < num; i++)
-		ac_drop_if_listed(players[i]);
+		drop_if_banned(players[i]);
 }
 
 public task_ac_drop_player(taskid)
 {
-	ac_drop_if_listed(taskid - TASK_AC_DROP_BASE);
+	drop_if_banned(taskid - TASK_AC_DROP_BASE);
 }
