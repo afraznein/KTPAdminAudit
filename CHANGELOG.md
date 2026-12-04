@@ -2,6 +2,57 @@
 
 All notable changes to KTP Admin Audit will be documented in this file.
 
+## [2.10.0] - 2026-12-03
+
+### Fixed — an in-game `.ban` was only a kick
+
+KTP-ReHLDS refuses `banid` and `removeid` unconditionally, and every ban and unban here
+was one of those console commands (`writeid` still ran, but only rewrote an empty
+`banned.cfg`). So `.ban` dropped the player and logged and posted a
+ban, and the player could reconnect at once; the boot re-apply of timed bans did nothing
+either. Admin bans are now enforced by the plugin at `client_authorized`/`client_putinserver`,
+the way the central list already was: the ban table (`g_gameBan*`, loaded from
+`ktp_timed_bans.ini` at boot and persisting across map changes) is checked at join, a
+permanent or unexpired entry drops the player, and a timed one stops matching when it expires.
+`.unban` clears the table entry and the record line. Every `banid`/`removeid`/`writeid` call
+is gone, and so is the central list's re-apply of an admin ban on revocation: the two tables
+are separate, so a central entry that lapses or is revoked never lifts an admin ban.
+
+The ban embed no longer goes out for a ban that will not hold: an invalid SteamID, or a full
+table (256 live bans; an expired slot is reused first), posts an "Admin KICK" embed that says
+the ban is not enforced, and nothing is recorded. The `.unban` embed says whether this server
+had an active admin ban for the id.
+
+The ban embed now names the server and says the ban applies there only.
+
+### Fixed — the record file could lose live bans past the 256 cap
+
+The boot load counted expired lines against the 256-entry cap before dropping them, so
+expired lines could crowd out the newest live bans, and the pruning rewrite then deleted
+those from the file. Expired lines are now dropped first (a later expired line still ends
+an earlier ban for the same id), and a file with more live bans than the table holds is
+left as it is rather than rewritten. The `.unban` rewrite had the same cap; it now streams
+the file through a temp copy and renames it over the original, so it keeps every other
+line however long the file is, and a crash mid-write leaves the old file intact.
+
+Bans stay per server, as they were when the engine held them. `banned.cfg` is no longer
+written by this plugin.
+
+### Changed — the refusal embed decodes the generation
+
+The "Central Ban List REFUSED" embed pointed at "the AC API audit for generation N", which
+nothing stores, so it could not be looked up. It now prints the generation decoded from its
+text: "newest ban row id X, Y revoked" (the generation is `MAX(id) * 1000000` plus the
+revoked count). The list file still names no acting admin, by ruling. The embed also gives
+the number of malformed rows skipped, the usual cause of an INCOMPLETE list.
+
+### Fixed — central list generation overflowed at ban id 2148
+
+The generation is `MAX(id) * 1000000` plus the revoked count, a 64-bit value, and it was read
+with `str_to_num` into a 32-bit cell. From id 2148 every generation saturated to 2147483647, so
+every later list looked unchanged and new central bans and revocations waited for the next
+restart. The generation is now kept and compared as text.
+
 ## [2.9.0] - 2026-12-02
 
 ### Changed — a refused central ban list now reaches Discord

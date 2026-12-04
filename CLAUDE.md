@@ -27,7 +27,8 @@ Menu-based admin system with comprehensive audit logging:
 - `.kick` / `.ban` - Player management with immunity support
 - `.changemap` - Map selection from ktp_maps.ini (5-second countdown)
 - `.restart` / `.quit` - Server control commands (confirm required during a live match)
-- RCON and console shutdown audit; applies the central KTP ban list (`ktp_ac_bans.ini`)
+- RCON and console shutdown audit
+- Ban enforcement at join: the engine refuses `banid`, so admin bans (`ktp_timed_bans.ini`) and the central KTP ban list (`ktp_ac_bans.ini`) are both enforced by this plugin
 
 Admin actions are logged to the console log and posted to the Discord audit channels.
 Not everything posts: RCON commands outside a short list, console shutdowns inside the
