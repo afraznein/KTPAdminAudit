@@ -38,6 +38,14 @@ line however long the file is, and a crash mid-write leaves the old file intact.
 Bans stay per server, as they were when the engine held them. `banned.cfg` is no longer
 written by this plugin.
 
+### Changed — the refusal embed decodes the generation
+
+The "Central Ban List REFUSED" embed pointed at "the AC API audit for generation N", which
+nothing stores, so it could not be looked up. It now prints the generation decoded from its
+text: "newest ban row id X, Y revoked" (the generation is `MAX(id) * 1000000` plus the
+revoked count). The list file still names no acting admin, by ruling. The embed also gives
+the number of malformed rows skipped, the usual cause of an INCOMPLETE list.
+
 ### Fixed — central list generation overflowed at ban id 2148
 
 The generation is `MAX(id) * 1000000` plus the revoked count, a 64-bit value, and it was read

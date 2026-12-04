@@ -64,6 +64,8 @@
  *   way the central list already was: the engine refuses banid, so .ban had
  *   been a kick. banid/removeid/writeid calls removed. The central list
  *   generation is kept as a string, so ids past 2147 no longer overflow it.
+ *   The refusal embed decodes the generation (newest ban row id, revoked
+ *   count) and counts malformed rows.
  *
  * v2.9.0 (2026-12-02) - A central ban list this server refuses (incomplete or
  *   capped) posts one Discord embed per distinct refused file; an accepted
@@ -2566,7 +2568,25 @@ bool:ac_is_applied(const sid[])
 // Refusals only: the AC API audits every central-list change, but it cannot see
 // this instance keep its old list. Posted once per distinct refused file, since
 // the poll re-reads the same file every minute.
-bool:ac_banlist_accepted(const generation[], parsed, declared, bool:capped)
+// The generation is MAX(id) * 1000000 + revoked count: the last six digits are the
+// count, the rest the newest ban row's id. Decoded from the text, never a cell.
+ac_generation_pair(const generation[], out[], len)
+{
+	new n = strlen(generation);
+	if (!n)
+	{
+		copy(out, len, "no generation in the header");
+		return;
+	}
+	new id[24];
+	if (n > 6)
+		copy(id, n - 6, generation);
+	else
+		copy(id, charsmax(id), "0");
+	formatex(out, len, "newest ban row id %s, %d revoked", id, str_to_num(generation[n > 6 ? n - 6 : 0]));
+}
+
+bool:ac_banlist_accepted(const generation[], parsed, declared, bool:capped, malformed = 0)
 {
 	new outcome[16];
 	// Capped first: the read stops at the cap, so a capped file never reaches its
@@ -2597,7 +2617,7 @@ bool:ac_banlist_accepted(const generation[], parsed, declared, bool:capped)
 		return false;
 	copy(g_acRefusalPosted, charsmax(g_acRefusalPosted), key);
 
-	new server[64], detail[96], description[512];
+	new server[64], detail[128], pair[64], description[512];
 	get_cvar_string("hostname", server, charsmax(server));
 	if (capped)
 		formatex(detail, charsmax(detail), "more than %d entries", MAX_AC_BANS);
@@ -2605,9 +2625,13 @@ bool:ac_banlist_accepted(const generation[], parsed, declared, bool:capped)
 		formatex(detail, charsmax(detail), "%d rows read, no END terminator", parsed);
 	else
 		formatex(detail, charsmax(detail), "%d rows read, %d declared", parsed, declared);
+	// A row this plugin's shape check rejects is the usual cause of INCOMPLETE.
+	if (malformed)
+		format(detail, charsmax(detail), "%s, %d malformed row%s skipped", detail, malformed, malformed == 1 ? "" : "s");
+	ac_generation_pair(generation, pair, charsmax(pair));
 	formatex(description, charsmax(description),
-		"**Server:** %s^n**Action:** apply central ban list generation %s^n**Outcome:** %s (%s); kept the previous list (%d entries)^n**Acting admin:** not carried in the list file; see the AC API audit for generation %s",
-		server, generation[0] ? generation : "(none)", outcome, detail, g_acAppliedCount, generation[0] ? generation : "(none)");
+		"**Server:** %s^n**Action:** apply central ban list generation %s (%s)^n**Outcome:** %s (%s); kept the previous list (%d entries)",
+		server, generation[0] ? generation : "(none)", pair, outcome, detail, g_acAppliedCount);
 	ktp_discord_send_embed_audit("<:KTP:1002382703020212245> Central Ban List REFUSED", description, KTP_DISCORD_COLOR_RED);
 	return false;
 }
@@ -2685,7 +2709,7 @@ refresh_ac_ban_list(bool:force)
 	}
 	fclose(file);
 
-	if (!ac_banlist_accepted(generation, count, endRows, capped))
+	if (!ac_banlist_accepted(generation, count, endRows, capped, malformed))
 		return;
 	if (!force && generation[0] && equal(generation, g_acGeneration))
 		return;   // unchanged; the common path, and it costs one read

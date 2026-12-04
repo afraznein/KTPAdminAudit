@@ -134,12 +134,16 @@ class Source:
         if m is None:
             return None
         body = _brace_block(self.code, m.end() - 1)
-        params = []
+        params, defaults = [], {}
         for p in m.group("params").split(","):
-            p = p.split("=")[0].strip()
+            p, _, default = p.partition("=")
+            p = p.strip()
             if p:
-                params.append(re.sub(r"^(?:const\s+)?(?:\w+:)?", "", p).split("[")[0].strip())
-        return params, Parser(body).block()
+                name = re.sub(r"^(?:const\s+)?(?:\w+:)?", "", p).split("[")[0].strip()
+                params.append(name)
+                if default.strip():
+                    defaults[name] = Parser("{" + default.strip() + ";}").block()[1][0][1]
+        return params, defaults, Parser(body).block()
 
 
 _TOKEN = re.compile(r"""
@@ -583,8 +587,11 @@ class Sim:
                     raise NotImplementedError(f"{name} writes argument {i}, which is not a variable")
                 refs[i](v)
             return ret
-        params, body = fn
+        params, defaults, body = fn
         local = dict(zip(params, args))
+        for name in params[len(args):]:
+            if name in defaults:
+                local[name] = self._eval(defaults[name], {})
         try:
             self._exec(body, local)
             ret = 0

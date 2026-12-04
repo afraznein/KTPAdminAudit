@@ -243,7 +243,8 @@ def test_incomplete_list_posts_one_embed(sim):
     assert "REFUSED" in title
     assert "KTP - Test 1" in body and "generation 7000003" in body
     assert "INCOMPLETE (9 rows read, 12 declared)" in body and "(11 entries)" in body
-    assert "Acting admin:" in body
+    assert "newest ban row id 7, 3 revoked" in body
+    assert "Acting admin" not in body and "AC API audit" not in body
     assert any("AC_BANLIST_INCOMPLETE" in line for line in sim.logs)
 
 
@@ -287,6 +288,32 @@ def test_refusal_embed_carries_no_secret(sim):
     sim.cvars["sv_password"] = SECRET
     verdict(sim, "7000011", 1, 2)
     assert sim.embeds and SECRET not in _everything(sim)
+
+
+@pytest.mark.parametrize("generation,pair", [
+    ("2148000003", "newest ban row id 2148, 3 revoked"),
+    ("9223372036854775807", "newest ban row id 9223372036854, 775807 revoked"),
+    ("42", "newest ban row id 0, 42 revoked"),
+    ("", "no generation in the header"),
+])
+def test_refusal_embed_decodes_the_generation(sim, generation, pair):
+    verdict(sim, generation, 9, 12)
+    assert pair in sim.embeds[0][1]
+
+
+def test_refusal_embed_counts_malformed_rows(sim):
+    sim.call("ac_banlist_accepted", ["2148000003", 9, 10, False, 1])
+    assert "9 rows read, 10 declared, 1 malformed row skipped" in sim.embeds[0][1]
+
+
+def test_refresh_passes_the_malformed_count_to_the_embed(sim):
+    sim.files[f"{CONFIGS_DIR}/ktp_ac_bans.ini"] = (
+        "; version=1 generation=2148000003 rows=2 rendered_utc=x\n"
+        "STEAM_0:0:1|0|ok\nnot-a-steamid|0|bad\n; END rows=2 generation=2148000003\n")
+    sim.call("refresh_ac_ban_list", [False])
+    body = sim.embeds[0][1]
+    assert "1 rows read, 2 declared, 1 malformed row skipped" in body
+    assert "newest ban row id 2148, 3 revoked" in body
 
 
 def test_refresh_posts_only_through_the_refusal_path():
