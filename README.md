@@ -1,6 +1,6 @@
 # KTP Admin Audit Plugin
 
-**Version:** 2.10.0
+**Version:** 2.10.1
 **Author:** Nein_
 **Date:** December 2026
 
@@ -22,7 +22,7 @@ Designed to work with KTP ReHLDS where kick/ban console commands are blocked at 
 - **Admin Bans Enforced at Join** - KTP-ReHLDS refuses `banid`, so the plugin enforces every `.ban` itself: the player is dropped at connect until the ban expires or is lifted with `.unban <steamid>`; bans survive restarts via `ktp_timed_bans.ini` (v2.10.0+; before that an in-game ban was only a kick)
 - **Central Ban List** - Enforces `ktp_ac_bans.ini` from the AC API at join (v2.7.20+); drops a listed player who is already connected and refuses an in-game `.unban` of a central ban (v2.8.0+). Admin bans are a separate table, so a central entry expiring or being revoked never lifts one (v2.10.0+). Accepted changes are console log only (the AC API audits them); a list this server refuses as incomplete or capped posts one embed (v2.9.0+)
 - **Discord Audit Logging** - Real-time notifications to all configured audit channels
-- **RCON Audit Logging** - Every successful RCON command is logged by **name** with its source IP, never its arguments (v2.8.0+). With `sv_rcon_condebug 0` this is the only RCON record. A short list (ban/IP filters, map changes, `exec`, `alias`, password changes, quit/restart attempts) also posts an embed. Failed RCON auth attempts are batched into per-minute Discord summaries (ReHLDS .928+; working again from v2.8.0, a task-ID clash had stopped them)
+- **RCON Audit Logging** - Every successful RCON command is logged by **name** with its source IP, never its arguments (v2.8.0+). The name ends where the engine's tokenizer ends it: at whitespace, a quote, or any of `{ } ( ) ' , :` (v2.10.1+). With `sv_rcon_condebug 0` this is the only RCON record. A short list (ban/IP filters, map changes, `exec`, `alias`, password changes, quit/restart attempts) also posts an embed. Failed RCON auth attempts are batched into per-minute Discord summaries (ReHLDS .928+; working again from v2.8.0, a task-ID clash had stopped them)
 - **Console Shutdown Audit** - `quit`/`exit`/`restart`/`_restart` from the command buffer (host console, LinuxGSM's tmux input, `server_cmd`, exec'd configs) is logged and posted, except inside the nightly restart window (02:55-03:20 server local time), where it is logged only (v2.8.0+)
 - **Admin Server Commands** - `.restart` / `.quit` with ADMIN_RCON flag (v2.3.0+); during a live match they need `.restart confirm` / `.quit confirm` within 10 seconds (v2.8.0+)
 - **Match Protection** - `.changemap` blocked during active matches (requires KTPMatchHandler)
@@ -195,8 +195,9 @@ Duration: 1 day
 
 Audit embed types: Admin KICK, Admin KICK (invalid SteamID), Admin BAN, Admin UNBAN,
 Admin Map Change / Player Map Change (by whether the caller holds an admin flag), Admin
-Server Restart, Admin Server Shutdown, Console Server Control, RCON Command, RCON restart
-attempt (refused by engine), RCON Quit BLOCKED, RCON Auth Failures, and Central Ban List
+Server Restart, Admin Server Shutdown, Console Server Control, RCON Command, RCON ban command
+attempt (refused by engine) (v2.10.1+: `banid`, `removeid`, `addip`, `removeip`, which the engine
+refuses), RCON restart attempt (refused by engine), RCON Quit BLOCKED, RCON Auth Failures, and Central Ban List
 REFUSED (v2.9.0+: this server kept its previous list because the new one was incomplete or
 over the 256-entry cap; one embed per distinct refused file, not one per poll).
 

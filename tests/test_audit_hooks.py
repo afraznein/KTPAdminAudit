@@ -74,15 +74,46 @@ def test_every_successful_command_is_logged_but_only_the_short_list_posts(sim):
     ("status", "status"), ("  status  ", "status"), ('"status"', "status"),
     ("banid\t0 STEAM_0:0:1", "banid"), ("rcon_password\tx", "rcon_password"),
     ('"rcon_password x', "rcon_password"), ("", "(empty)"),
+    ("rcon_password(x", "rcon_password"), ("quit(", "quit"), ("map{x}", "map"),
+    ("exec)a", "exec"), ("alias'x", "alias"), ("banid,0", "banid"), ("sv_password:x", "sv_password"),
+    ("(quit", "("), (":x", ":"),
 ])
 def test_name_ends_where_the_engine_tokenizer_ends_it(sim, command, name):
     rcon(sim, command)
     assert sim.logs[0] == f"[KTP] RCON: {name} from {IP}"
 
 
+def test_password_glued_on_with_a_word_break_still_posts_the_setter(sim):
+    rcon(sim, f"rcon_password({SECRET}")
+    assert len(sim.embeds) == 1 and "rcon_password" in sim.embeds[0][1]
+    assert SECRET not in _everything(sim)
+
+
+def test_quit_with_a_word_break_is_blocked_not_reported_as_console(sim):
+    # The engine reads `quit(` as quit and refuses it; the console hook then
+    # sees quit, which the rcon marker must cover.
+    rcon(sim, "quit(")
+    console(sim, "quit")
+    assert [t for t, _ in sim.embeds] == ["<:KTP:1002382703020212245> RCON Quit BLOCKED"]
+
+
 def test_command_names_compare_case_insensitively(sim):
     rcon(sim, "BanId 0 STEAM_0:0:5")
     assert len(sim.embeds) == 1
+
+
+@pytest.mark.parametrize("command", ["banid 0 STEAM_0:0:1", "removeid STEAM_0:0:1",
+                                     "addip 0 198.51.100.9", "REMOVEIP 198.51.100.9"])
+def test_ban_filter_commands_post_as_refused_attempts(sim, command):
+    rcon(sim, command)
+    assert len(sim.embeds) == 1
+    assert "ban command attempt (refused by engine)" in sim.embeds[0][0]
+
+
+@pytest.mark.parametrize("command", ["changelevel dod_anzio", "map dod_avalanche", "exec server.cfg"])
+def test_commands_the_engine_runs_still_post_as_commands(sim, command):
+    rcon(sim, command)
+    assert len(sim.embeds) == 1 and sim.embeds[0][0].endswith("RCON Command")
 
 
 def test_restart_embed_says_the_engine_refuses_it(sim):
