@@ -1,8 +1,8 @@
-/* KTP Admin Audit v2.10.1
+/* KTP Admin Audit v2.11.0
  * Menu-based admin kick/ban/changemap with full audit logging
  *
  * AUTHOR: Nein_
- * VERSION: 2.10.1
+ * VERSION: 2.11.0
  * DATE: 2026-12-05
  * GITHUB: https://github.com/afraznein/KTPAdminAudit
  *
@@ -60,6 +60,11 @@
  * authorize/putinserver alongside the central list.
  *
  * ========== CHANGELOG ==========
+ * v2.11.0 (2026-12-05) - Central list: an empty or non-numeric expiry is a
+ *   malformed row, not a permanent ban; a refusal and a bad row are logged
+ *   once, not every poll; a list file that disappears after one was applied
+ *   is logged and posted once. Both ban tables hold 1024 entries (was 256).
+ *
  * v2.10.1 (2026-12-05) - The rcon command name ends where the engine's
  *   tokenizer ends it, at { } ( ) ' , : too, so `quit(` is audited as quit.
  *   banid/removeid/addip/removeip over rcon post as refused attempts.
@@ -304,7 +309,7 @@ native ktp_drop_client(id, const reason[] = "");
 native ktp_is_match_active();
 
 #define PLUGIN_NAME    "KTP Admin Audit"
-#define PLUGIN_VERSION "2.10.1"
+#define PLUGIN_VERSION "2.11.0"
 #define PLUGIN_AUTHOR  "Nein_"
 
 // Menu action constants
@@ -395,7 +400,7 @@ new g_menuReason[33][MAX_REASON_LEN + 1];
 // Admin ban records. The engine refuses banid, so this file and the table
 // below are the only place an in-game ban exists; the join check enforces them.
 #define TIMED_BANS_FILE "ktp_timed_bans.ini"
-#define MAX_TIMED_BANS 256
+#define MAX_TIMED_BANS 1024
 
 // Admin bans this process enforces: the record file at boot plus every ban
 // since. Epoch 0 = permanent.
@@ -408,7 +413,7 @@ new g_gameBanCount = 0;
 #define BAN_ADMIN   2
 
 #define AC_BANS_FILE "ktp_ac_bans.ini"
-#define MAX_AC_BANS 256
+#define MAX_AC_BANS 1024
 #define AC_BANS_POLL_SECONDS 60.0
 
 new g_acApplied[MAX_AC_BANS][35];
@@ -419,6 +424,14 @@ new g_acAppliedCount = 0;
 new g_acGeneration[24];
 // Key of the last refusal posted to Discord; cleared when a list is accepted.
 new g_acRefusalPosted[64];
+// The poll re-reads an unchanged file every minute; its bad rows are logged the
+// first time a generation is read, not on every read.
+new g_acRowsLoggedFor[24];
+new bool:g_acRowsLogged = false;
+// Set once a list has been applied this process, so a file that later vanishes
+// is reported (once) instead of silently keeping the old list.
+new bool:g_acListApplied = false;
+new bool:g_acMissingPosted = false;
 
 new bool:g_adminBansLoaded = false; // globals persist across map changes — latches the load to once per boot
 
@@ -542,7 +555,7 @@ public plugin_cfg()
 	// mode) plus a poll, so a distribution push lands within a minute rather than
 	// waiting for the next map. Cheap when unchanged — the generation header short-
 	// circuits before any reconcile work.
-	refresh_ac_ban_list(false);
+	refresh_ac_ban_list();
 	remove_task(TASK_AC_BAN_POLL);
 	set_task(AC_BANS_POLL_SECONDS, "task_ac_ban_poll", TASK_AC_BAN_POLL, _, _, "b");
 }
@@ -2614,30 +2627,31 @@ bool:ac_banlist_accepted(const generation[], parsed, declared, bool:capped, malf
 	// Capped first: the read stops at the cap, so a capped file never reaches its
 	// terminator and would otherwise be reported as incomplete.
 	if (capped)
-	{
 		copy(outcome, charsmax(outcome), "CAPPED");
-		log_amx("[KTP] AC_BANLIST_CAPPED list exceeds %d entries — KEEPING previous list", MAX_AC_BANS);
-	}
 	// A list that does not carry its terminator is a PARTIAL file. Keep whatever we
 	// already applied and say so — applying a fragment would silently unban everyone
 	// past the truncation point, which is the one failure that looks like success.
 	else if (declared < 0 || declared != parsed)
-	{
 		copy(outcome, charsmax(outcome), "INCOMPLETE");
-		log_amx("[KTP] AC_BANLIST_INCOMPLETE parsed=%d declared=%d — KEEPING previous list (%d entries)",
-			parsed, declared, g_acAppliedCount);
-	}
 	else
 	{
 		g_acRefusalPosted[0] = EOS;
 		return true;
 	}
 
+	// The poll re-reads the same refused file every minute: log and post it once.
 	new key[64];
 	formatex(key, charsmax(key), "%s %s %d %d", outcome, generation, parsed, declared);
 	if (equal(key, g_acRefusalPosted))
 		return false;
 	copy(g_acRefusalPosted, charsmax(g_acRefusalPosted), key);
+
+	if (capped)
+		log_amx("[KTP] AC_BANLIST_CAPPED generation=%s list exceeds %d entries — KEEPING previous list (%d entries)",
+			generation[0] ? generation : "(none)", MAX_AC_BANS, g_acAppliedCount);
+	else
+		log_amx("[KTP] AC_BANLIST_INCOMPLETE generation=%s parsed=%d declared=%d malformed=%d — KEEPING previous list (%d entries)",
+			generation[0] ? generation : "(none)", parsed, declared, malformed, g_acAppliedCount);
 
 	new server[64], detail[128], pair[64], description[512];
 	get_cvar_string("hostname", server, charsmax(server));
@@ -2658,20 +2672,43 @@ bool:ac_banlist_accepted(const generation[], parsed, declared, bool:capped, malf
 	return false;
 }
 
-public task_ac_ban_poll()
+// The list is distributed with deletions synced, so a removed source removes it
+// here, and this instance would keep its last list until the next restart.
+ac_banlist_missing(const path[])
 {
-	refresh_ac_ban_list(false);
+	log_amx("[KTP] AC_BANLIST_MISSING %s is gone — KEEPING previous list generation=%s (%d entries)",
+		path, g_acGeneration[0] ? g_acGeneration : "(none)", g_acAppliedCount);
+
+	new server[64], description[384];
+	get_cvar_string("hostname", server, charsmax(server));
+	formatex(description, charsmax(description),
+		"**Server:** %s^n**Action:** read the central ban list^n**Outcome:** MISSING (the file is gone); kept the previous list, generation %s (%d entries), until it returns or the server restarts",
+		server, g_acGeneration[0] ? g_acGeneration : "(none)", g_acAppliedCount);
+	ktp_discord_send_embed_audit("<:KTP:1002382703020212245> Central Ban List MISSING", description, KTP_DISCORD_COLOR_RED);
 }
 
-// force=true re-applies even when the generation is unchanged (admin command).
-refresh_ac_ban_list(bool:force)
+public task_ac_ban_poll()
+{
+	refresh_ac_ban_list();
+}
+
+refresh_ac_ban_list()
 {
 	new path[192];
 	get_ac_bans_path(path, charsmax(path));
 
 	new file = fopen(path, "r");
 	if (!file)
-		return;   // not distributed yet — silent, this is the normal pre-rollout state
+	{
+		// Nothing applied yet is the normal state before the list is distributed.
+		if (g_acListApplied && !g_acMissingPosted)
+		{
+			g_acMissingPosted = true;
+			ac_banlist_missing(path);
+		}
+		return;
+	}
+	g_acMissingPosted = false;
 
 	static sids[MAX_AC_BANS][35];
 	static epochs[MAX_AC_BANS];
@@ -2697,29 +2734,28 @@ refresh_ac_ban_list(bool:force)
 
 		// steamid|unban_epoch|reason  (epoch 0 = permanent)
 		new pipe1 = contain(line, "|");
-		if (pipe1 <= 0)
+		new sid[35], epochStr[16];
+		if (pipe1 > 0)
 		{
-			malformed++;
-			continue;
+			copy(sid, min(pipe1, charsmax(sid)), line);
+			new epochStart = pipe1 + 1;
+			new pipe2 = contain(line[epochStart], "|");
+			if (pipe2 > 0)
+				copy(epochStr, min(pipe2, charsmax(epochStr)), line[epochStart]);
+			else
+				copy(epochStr, charsmax(epochStr), line[epochStart]);
 		}
-		new sid[35], epoch = 0;
-		copy(sid, min(pipe1, charsmax(sid)), line);
-		new epochStart = pipe1 + 1;
-		new pipe2 = contain(line[epochStart], "|");
-		new epochStr[16];
-		if (pipe2 > 0)
-			copy(epochStr, min(pipe2, charsmax(epochStr)), line[epochStart]);
-		else
-			copy(epochStr, charsmax(epochStr), line[epochStart]);
-		epoch = str_to_num(epochStr);
 
-		// Strict shape: only a real SteamID can ever match at join.
-		if (!is_valid_steamid_shape(sid))
+		// Strict shape: only a real SteamID can ever match at join, and epoch 0
+		// is a permanent ban, so an empty or non-numeric expiry must not read as one.
+		if (!is_valid_steamid_shape(sid) || !is_all_digits(epochStr))
 		{
 			malformed++;
-			log_amx("[KTP] AC_BANLIST_MALFORMED skipped: '%s'", line);
+			if (!g_acRowsLogged || !equal(generation, g_acRowsLoggedFor))
+				log_amx("[KTP] AC_BANLIST_MALFORMED skipped: '%s'", line);
 			continue;
 		}
+		new epoch = str_to_num(epochStr);
 		if (count >= MAX_AC_BANS)
 		{
 			capped = true;
@@ -2730,10 +2766,12 @@ refresh_ac_ban_list(bool:force)
 		count++;
 	}
 	fclose(file);
+	copy(g_acRowsLoggedFor, charsmax(g_acRowsLoggedFor), generation);
+	g_acRowsLogged = true;
 
 	if (!ac_banlist_accepted(generation, count, endRows, capped, malformed))
 		return;
-	if (!force && generation[0] && equal(generation, g_acGeneration))
+	if (generation[0] && equal(generation, g_acGeneration))
 		return;   // unchanged; the common path, and it costs one read
 
 	// Counted against the previous set before it is replaced: an addition gates the
@@ -2776,6 +2814,7 @@ refresh_ac_ban_list(bool:force)
 		g_acAppliedCount++;
 	}
 	copy(g_acGeneration, charsmax(g_acGeneration), generation);
+	g_acListApplied = true;
 
 	// Drop anyone already on the server whom a new entry covers.
 	if (added)

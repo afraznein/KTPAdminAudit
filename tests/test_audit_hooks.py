@@ -288,7 +288,7 @@ def test_capped_list_posts_one_embed_as_capped(sim):
     # The read stops at the cap before the terminator, so declared is -1 here.
     assert verdict(sim, "7000004", sim.g["MAX_AC_BANS"], -1, True) is False
     assert len(sim.embeds) == 1
-    assert "CAPPED (more than 256 entries)" in sim.embeds[0][1]
+    assert f"CAPPED (more than {sim.g['MAX_AC_BANS']} entries)" in sim.embeds[0][1]
     assert any("AC_BANLIST_CAPPED" in line for line in sim.logs)
     assert not any("AC_BANLIST_INCOMPLETE" in line for line in sim.logs)
 
@@ -300,11 +300,13 @@ def test_each_distinct_refusal_posts_its_own_embed(sim):
     assert len(sim.embeds) == 3
 
 
-def test_the_poll_rereading_one_refused_file_posts_once(sim):
+def test_the_poll_rereading_one_refused_file_posts_and_logs_once(sim):
     for _ in range(5):
         assert verdict(sim, "7000008", 9, 12) is False
     assert len(sim.embeds) == 1
-    assert sum("AC_BANLIST_INCOMPLETE" in line for line in sim.logs) == 5
+    assert sum("AC_BANLIST_INCOMPLETE" in line for line in sim.logs) == 1
+    verdict(sim, "7000012", 9, 12)    # control: a new refused file logs again
+    assert sum("AC_BANLIST_INCOMPLETE" in line for line in sim.logs) == 2
 
 
 def test_same_refusal_after_an_accepted_list_posts_again(sim):
@@ -341,7 +343,7 @@ def test_refresh_passes_the_malformed_count_to_the_embed(sim):
     sim.files[f"{CONFIGS_DIR}/ktp_ac_bans.ini"] = (
         "; version=1 generation=2148000003 rows=2 rendered_utc=x\n"
         "STEAM_0:0:1|0|ok\nnot-a-steamid|0|bad\n; END rows=2 generation=2148000003\n")
-    sim.call("refresh_ac_ban_list", [False])
+    sim.call("refresh_ac_ban_list", [])
     body = sim.embeds[0][1]
     assert "1 rows read, 2 declared, 1 malformed row skipped" in body
     assert "newest ban row id 2148, 3 revoked" in body
@@ -349,9 +351,10 @@ def test_refresh_passes_the_malformed_count_to_the_embed(sim):
 
 def test_refresh_posts_only_through_the_refusal_path():
     # Pin the shape as well as running it: the verdict gates the generation
-    # compare, and nothing in the refresh posts or reaches the engine.
+    # compare, and nothing in the refresh posts (other than through the refusal
+    # and missing-file helpers) or reaches the engine.
     code = SOURCE.read_text(encoding="utf-8")
-    start = code.index("\nrefresh_ac_ban_list(bool:force)")
+    start = code.index("\nrefresh_ac_ban_list()")
     body = code[start:code.index("\nban_source(", start)]
     assert "ktp_discord" not in body and "server_cmd" not in body
     assert body.index("if (!ac_banlist_accepted(") < body.index("equal(generation, g_acGeneration)")
@@ -422,7 +425,7 @@ def central_list(sim, generation, rows):
     body = "".join(f"{sid}|{epoch}|test\n" for sid, epoch in rows)
     sim.files[AC_FILE] = (f"; version=1 generation={generation} rows={len(rows)} rendered_utc=x\n"
                           f"{body}; END rows={len(rows)} generation={generation}\n")
-    sim.call("refresh_ac_ban_list", [False])
+    sim.call("refresh_ac_ban_list", [])
     sim.run_tasks()
 
 
@@ -430,6 +433,12 @@ def mutated(old, new):
     raw = SOURCE.read_text(encoding="utf-8")
     assert raw.count(old) == 1, old
     return arm(Sim(Source(text=raw.replace(old, new))))
+
+
+@pytest.fixture
+def small(sim):
+    """The admin-ban table cut to 256, so the cap tests stay quick."""
+    return mutated("#define MAX_TIMED_BANS 1024", "#define MAX_TIMED_BANS 256")
 
 
 def test_ban_then_reconnect_is_dropped_at_join(bans):
@@ -648,14 +657,14 @@ def record_ids(sim):
     return [line.split("|")[0] for line in sim.files[BANS_FILE].splitlines() if line]
 
 
-def test_expired_lines_do_not_crowd_out_live_bans(bans):
+def test_expired_lines_do_not_crowd_out_live_bans(small):
     perm = [(f"STEAM_0:0:{10000 + i}", 0) for i in range(250)]
-    stale = [(f"STEAM_0:0:{20000 + i}", bans.systime - 10) for i in range(6)]
-    write_records(bans, perm + stale)
+    stale = [(f"STEAM_0:0:{20000 + i}", small.systime - 10) for i in range(6)]
+    write_records(small, perm + stale)
     for pid, sid in ((TARGET, TARGET_SID), (OTHER, OTHER_SID), (4, "STEAM_0:1:999")):
-        seat(bans, pid, sid)
-        ban(bans, 0, target=pid)       # appended after the expired lines
-    final = restart(bans)
+        seat(small, pid, sid)
+        ban(small, 0, target=pid)       # appended after the expired lines
+    final = restart(small)
     assert final.g["g_gameBanCount"] == 253
     ids = record_ids(final)
     assert len(ids) == 253 and set(ids) == {sid for sid, _ in perm} | {TARGET_SID, OTHER_SID, "STEAM_0:1:999"}
@@ -669,21 +678,21 @@ def test_a_later_expired_line_still_ends_an_earlier_ban(bans):
     assert record_ids(after) == []
 
 
-def test_overflowing_file_is_left_whole_at_boot(bans):
+def test_overflowing_file_is_left_whole_at_boot(small):
     rows = [(f"STEAM_0:0:{30000 + i}", 0) for i in range(300)]
-    write_records(bans, rows)
-    after = restart(bans)
+    write_records(small, rows)
+    after = restart(small)
     assert len(record_ids(after)) == 300
     assert any("more than 256 live bans" in line for line in after.logs)
 
 
-def test_unban_rewrite_keeps_a_file_over_the_cap(bans):
+def test_unban_rewrite_keeps_a_file_over_the_cap(small):
     rows = [(f"STEAM_0:0:{30000 + i}", 0) for i in range(300)]
-    write_records(bans, rows)
-    unban(bans, "STEAM_0:0:30005")
-    ids = record_ids(bans)
+    write_records(small, rows)
+    unban(small, "STEAM_0:0:30005")
+    ids = record_ids(small)
     assert len(ids) == 299 and "STEAM_0:0:30005" not in ids
-    assert f"{BANS_FILE}.tmp" not in bans.files
+    assert f"{BANS_FILE}.tmp" not in small.files
 
 
 def test_join_scenario_fails_without_the_putinserver_check():
@@ -710,3 +719,98 @@ def test_pending_scenario_fails_without_the_authorize_check():
     m.call("client_authorized", [TARGET])
     m.run_tasks()
     assert m.drops == []
+
+
+# ---- central list: what counts as a row, and what is said about the file ----
+
+@pytest.mark.parametrize("row", [f"{TARGET_SID}||empty", f"{TARGET_SID}|abc|word",
+                                 f"{TARGET_SID}|-5|negative", f"{TARGET_SID}|1e9|exponent"])
+def test_a_non_numeric_expiry_is_malformed_not_permanent(bans, row):
+    # A skipped row leaves the list one short of its declared count, so it is
+    # refused whole rather than applied with that row read as permanent.
+    bans.files[AC_FILE] = ("; version=1 generation=3000002 rows=2 rendered_utc=x\n"
+                           f"{row}\n{OTHER_SID}|0|ok\n; END rows=2 generation=3000002\n")
+    bans.call("refresh_ac_ban_list", [])
+    bans.run_tasks()
+    assert join(bans, TARGET, TARGET_SID) == []
+    assert any(line.startswith("[KTP] AC_BANLIST_MALFORMED") and row in line for line in bans.logs)
+    assert "INCOMPLETE" in bans.embeds[-1][1] and "1 malformed row skipped" in bans.embeds[-1][1]
+
+
+def test_a_numeric_expiry_still_applies(bans):
+    # Control for the test above: the same file with digits in the field.
+    central_list(bans, "3000001", [(TARGET_SID, bans.systime + 600), (OTHER_SID, 0)])
+    assert join(bans, TARGET, TARGET_SID) == ["Banned (KTP central ban list)"]
+    assert bans.embeds == []
+
+
+def test_a_row_with_no_pipe_is_logged(bans):
+    bans.files[AC_FILE] = ("; version=1 generation=3000003 rows=1 rendered_utc=x\n"
+                           "no-pipe-here\n; END rows=1 generation=3000003\n")
+    bans.call("refresh_ac_ban_list", [])
+    assert any("AC_BANLIST_MALFORMED skipped: 'no-pipe-here'" in line for line in bans.logs)
+
+
+def test_a_bad_row_is_logged_once_per_generation(bans):
+    rows = [(OTHER_SID, 0), ("STEAM_0:0:x", 0)]
+    for _ in range(4):
+        central_list(bans, "3000004", rows)
+    assert sum("AC_BANLIST_MALFORMED" in line for line in bans.logs) == 1
+    central_list(bans, "3000005", rows)     # a new generation logs its bad rows again
+    assert sum("AC_BANLIST_MALFORMED" in line for line in bans.logs) == 2
+
+
+def _missing(sim):
+    return [e for e in sim.embeds if "MISSING" in e[0]]
+
+
+def test_a_list_that_disappears_is_reported_once_and_kept(bans):
+    central_list(bans, "3000006", [(TARGET_SID, 0)])
+    del bans.files[AC_FILE]
+    for _ in range(3):
+        bans.call("refresh_ac_ban_list", [])
+    assert len(_missing(bans)) == 1
+    assert "generation 3000006 (1 entries)" in _missing(bans)[0][1]
+    assert sum("AC_BANLIST_MISSING" in line for line in bans.logs) == 1
+    assert join(bans, TARGET, TARGET_SID) == ["Banned (KTP central ban list)"]
+
+
+def test_a_list_that_returns_and_vanishes_again_is_reported_again(bans):
+    central_list(bans, "3000007", [(TARGET_SID, 0)])
+    del bans.files[AC_FILE]
+    bans.call("refresh_ac_ban_list", [])
+    central_list(bans, "3000007", [(TARGET_SID, 0)])
+    del bans.files[AC_FILE]
+    bans.call("refresh_ac_ban_list", [])
+    assert len(_missing(bans)) == 2
+
+
+def test_no_list_yet_is_silent(bans):
+    for _ in range(3):
+        bans.call("refresh_ac_ban_list", [])
+    assert bans.embeds == [] and not any("AC_BANLIST" in line for line in bans.logs)
+
+
+# ---- caps: well past the 256 that froze the list ----
+
+def test_a_central_list_past_256_entries_is_applied(bans):
+    rows = [(f"STEAM_0:0:{40000 + i}", 0) for i in range(300)] + [(TARGET_SID, 0)]
+    central_list(bans, "4000001", rows)
+    assert not any("CAPPED" in t + d for t, d in bans.embeds)
+    assert join(bans, TARGET, TARGET_SID) == ["Banned (KTP central ban list)"]
+
+
+def test_a_central_list_over_the_cap_is_still_refused(bans):
+    cap = bans.g["MAX_AC_BANS"]
+    central_list(bans, "4000002", [(f"STEAM_0:0:{40000 + i}", 0) for i in range(cap + 1)])
+    assert any(f"CAPPED (more than {cap} entries)" in d for _, d in bans.embeds)
+
+
+def test_a_257th_admin_ban_holds(bans):
+    for i in range(256):
+        bans.g["g_gameBanSid"][i] = f"STEAM_0:0:{50000 + i}"
+        bans.g["g_gameBanEpoch"][i] = 0
+    bans.g["g_gameBanCount"] = 256
+    ban(bans, 0)
+    assert bans.embeds[-1][0].endswith("Admin BAN")
+    assert join(bans, TARGET, TARGET_SID) == ["Banned by admin (permanent)"]
