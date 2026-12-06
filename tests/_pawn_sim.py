@@ -34,7 +34,7 @@ STRING_ARGS = {
     "copy": {2}, "contain": {0, 1}, "containi": {0, 1}, "equal": {0, 1}, "equali": {0, 1},
     "strlen": {0}, "str_to_num": {0}, "log_amx": None, "formatex": None, "format": None,
     "fprintf": None,
-    "ktp_discord_send_embed_audit": {0, 1}, "client_print": None,
+    "ktp_discord_send_embed_audit": {0, 1}, "client_print": None, "console_print": None,
 }
 
 
@@ -407,6 +407,8 @@ class Sim:
         self.logs: list[str] = []
         self.embeds: list[tuple[str, str]] = []
         self.chat: list[str] = []
+        self.console: list[str] = []
+        self.argv: list[str] = []   # read_argv(0) is the command name
         self.systime = 1_800_000_000
         self.players: dict[int, dict] = {}
         self.drops: list[tuple[int, str]] = []
@@ -572,6 +574,19 @@ class Sim:
         if name == "client_print":
             self.chat.append(pawn_format(args[2], args[3:]))
             return 0
+        if name == "read_argv":
+            argv = self.argv
+            out(1, (argv[int(args[0])] if int(args[0]) < len(argv) else "")[:int(args[2])])
+            return 0
+        if name == "console_print":
+            self.console.append(pawn_format(args[1], args[2:]))
+            return 0
+        if name == "cmd_access":
+            # amxmisc: the server console always passes; a client needs the flag and the arg count.
+            pid, level, argc = int(args[0]), int(args[1]), int(args[3])
+            if len(self.argv) < argc:
+                return 0
+            return pid == 0 or bool(self.player(pid).get("flags", 0) & level)
         raise NotImplementedError(f"native {name!r} is not simulated")
 
     # ---- evaluation ----

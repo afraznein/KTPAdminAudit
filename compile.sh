@@ -1,5 +1,7 @@
 #!/bin/bash
 # KTPAdminAudit Plugin Compiler - WSL/Linux version
+#   bash compile.sh                  # production build -> compiled/, staged
+#   KTP_TEST_MODE=1 bash compile.sh  # Tier 2 test build -> compiled/test/, never staged
 
 # errexit, so an unchecked failure cannot run on into staging. The amxxpc
 # check below keeps its own message by capturing the rc explicitly.
@@ -62,6 +64,12 @@ STAGE_DIR="${KTP_STAGING_DIR:-/mnt/n/Nein_/KTP Git Projects/KTP DoD Server/serve
 # pinned to a reviewed build -- doing exactly that churned a wave pin on
 # 2026-08-10. Every stage call site already tests -d, so a sentinel disables it.
 [ -n "${KTP_NO_STAGE:-}" ] && STAGE_DIR="(staging disabled by KTP_NO_STAGE)"
+# Empty = production build; "1" = test-mode build, which must never reach the staging tree.
+TEST_MODE="${KTP_TEST_MODE:-}"
+if [ "$TEST_MODE" = "1" ]; then
+    OUTPUT_DIR="$OUTPUT_DIR/test"
+    STAGE_DIR="(staging disabled for a KTP_TEST_MODE build)"
+fi
 
 
 TEMP_BUILD="/tmp/ktpbuild"
@@ -175,7 +183,13 @@ sed 's/\r$//' "$SCRIPT_DIR/$PLUGIN_NAME.sma" > "$TEMP_BUILD/$PLUGIN_NAME.sma"
 cd "$TEMP_BUILD"
 # `set -e` would kill the script here, so the check below never ran.
 set +e
-./amxxpc "$PLUGIN_NAME.sma" -i./include -o"$PLUGIN_NAME.amxx"
+# amxxpc takes trailing NAME=VALUE args as #defines.
+if [ "$TEST_MODE" = "1" ]; then
+    echo "[INFO] Building with -DKTP_TEST_MODE: adds amx_ktp_audit_test_ban / _join / _unban (ADMIN_RCON)"
+    ./amxxpc "$PLUGIN_NAME.sma" -i./include -o"$PLUGIN_NAME.amxx" KTP_TEST_MODE=1
+else
+    ./amxxpc "$PLUGIN_NAME.sma" -i./include -o"$PLUGIN_NAME.amxx"
+fi
 AMXXPC_RC=$?
 set -e
 
