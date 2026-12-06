@@ -1,9 +1,9 @@
-/* KTP Admin Audit v2.11.0
+/* KTP Admin Audit v2.11.1
  * Menu-based admin kick/ban/changemap with full audit logging
  *
  * AUTHOR: Nein_
- * VERSION: 2.11.0
- * DATE: 2026-12-05
+ * VERSION: 2.11.1
+ * DATE: 2026-12-06
  * GITHUB: https://github.com/afraznein/KTPAdminAudit
  *
  * ========== OVERVIEW ==========
@@ -60,6 +60,11 @@
  * authorize/putinserver alongside the central list.
  *
  * ========== CHANGELOG ==========
+ * v2.11.1 (2026-12-06) - A KTP_TEST_MODE build (KTP_TEST_MODE=1 bash compile.sh)
+ *   adds amx_ktp_audit_test_ban / _join / _unban, so Tier 2 can ban an id,
+ *   read the join verdict and unban it without a client. .unban's table and
+ *   record half moved into lift_admin_ban(); no behaviour change in a normal build.
+ *
  * v2.11.0 (2026-12-05) - Central list: an empty or non-numeric expiry is a
  *   malformed row, not a permanent ban; a refusal and a bad row are logged
  *   once, not every poll; a list file that disappears after one was applied
@@ -309,7 +314,11 @@ native ktp_drop_client(id, const reason[] = "");
 native ktp_is_match_active();
 
 #define PLUGIN_NAME    "KTP Admin Audit"
-#define PLUGIN_VERSION "2.11.0"
+#if defined KTP_TEST_MODE
+#define PLUGIN_VERSION "2.11.1+test"
+#else
+#define PLUGIN_VERSION "2.11.1"
+#endif
 #define PLUGIN_AUTHOR  "Nein_"
 
 // Menu action constants
@@ -471,6 +480,17 @@ public plugin_init()
 	register_clcmd("say /unban", "cmd_unban");
 	register_clcmd("say_team /unban", "cmd_unban");
 	register_clcmd("ktp_unban", "cmd_unban");  // Console command
+
+#if defined KTP_TEST_MODE
+	// Tier 2's fake clients authorize as BOT, which the join check skips, so these
+	// drive the ban table for an id with no player behind it.
+	register_concmd("amx_ktp_audit_test_ban", "cmd_test_ban", ADMIN_RCON,
+		"<steamid> <minutes> - TEST-MODE ONLY: record an admin ban (0 = permanent)");
+	register_concmd("amx_ktp_audit_test_join", "cmd_test_join", ADMIN_RCON,
+		"<steamid> - TEST-MODE ONLY: the join check's verdict for an id");
+	register_concmd("amx_ktp_audit_test_unban", "cmd_test_unban", ADMIN_RCON,
+		"<steamid> - TEST-MODE ONLY: the .unban path");
+#endif
 
 	// Menu handlers
 	register_menucmd(register_menuid("KTP Kick Menu"), 1023, "menu_player_handler");
@@ -807,9 +827,7 @@ public cmd_unban(id)
 		return PLUGIN_HANDLED;
 	}
 
-	new bool:hadBan = game_ban_active(args);
-	game_ban_untrack(args);
-	queue_timed_ban_removal(args);
+	new bool:hadBan = lift_admin_ban(args);
 
 	if (hadBan)
 		client_print(id, print_chat, "[KTP] Unbanned %s.", args);
@@ -826,6 +844,92 @@ public cmd_unban(id)
 
 	return PLUGIN_HANDLED;
 }
+
+// True when an active admin ban was lifted; a stale record is cleared either way.
+bool:lift_admin_ban(const sid[])
+{
+	new bool:hadBan = game_ban_active(sid);
+	game_ban_untrack(sid);
+	queue_timed_ban_removal(sid);
+	return hadBan;
+}
+
+#if defined KTP_TEST_MODE
+bool:test_read_sid(id, sid[], len)
+{
+	read_argv(1, sid, len);
+	if (is_valid_steamid_shape(sid))
+		return true;
+	console_print(id, "KTP_AUDIT_TEST: ERROR reason=bad_steamid sid=%s", sid);
+	return false;
+}
+
+// The table and record half of .ban: execute_ban's own order, track then record.
+public cmd_test_ban(id, level, cid)
+{
+	// register_concmd's level is not enforced at client dispatch.
+	if (!cmd_access(id, level, cid, 3))
+		return PLUGIN_HANDLED;
+
+	new sid[35], arg[16];
+	if (!test_read_sid(id, sid, charsmax(sid)))
+		return PLUGIN_HANDLED;
+	read_argv(2, arg, charsmax(arg));
+	if (!is_all_digits(arg))
+	{
+		console_print(id, "KTP_AUDIT_TEST: ERROR reason=bad_minutes minutes=%s", arg);
+		return PLUGIN_HANDLED;
+	}
+
+	new minutes = str_to_num(arg);
+	new epoch = minutes > 0 ? get_systime() + minutes * 60 : 0;
+	new bool:recorded = game_ban_track(sid, epoch);
+	if (recorded)
+		record_timed_ban(sid, "tier2-test", "SERVER", "tier2-test", epoch);
+	log_amx("[KTP] TEST BAN sid=%s minutes=%d recorded=%d", sid, minutes, recorded);
+	console_print(id, "KTP_AUDIT_TEST: ban sid=%s recorded=%d", sid, recorded);
+	return PLUGIN_HANDLED;
+}
+
+// What ac_check_join decides for this id.
+public cmd_test_join(id, level, cid)
+{
+	if (!cmd_access(id, level, cid, 2))
+		return PLUGIN_HANDLED;
+
+	new sid[35];
+	if (!test_read_sid(id, sid, charsmax(sid)))
+		return PLUGIN_HANDLED;
+
+	new source = ban_source(sid), name[8];
+	if (source == BAN_CENTRAL)
+		copy(name, charsmax(name), "central");
+	else if (source == BAN_ADMIN)
+		copy(name, charsmax(name), "admin");
+	else
+		copy(name, charsmax(name), "none");
+	console_print(id, "KTP_AUDIT_TEST: join sid=%s source=%s", sid, name);
+	return PLUGIN_HANDLED;
+}
+
+// .unban without the chat and embed: the central list still wins.
+public cmd_test_unban(id, level, cid)
+{
+	if (!cmd_access(id, level, cid, 2))
+		return PLUGIN_HANDLED;
+
+	new sid[35];
+	if (!test_read_sid(id, sid, charsmax(sid)))
+		return PLUGIN_HANDLED;
+
+	new bool:cleared = false;
+	if (!ac_is_applied(sid))
+		cleared = lift_admin_ban(sid);
+	log_amx("[KTP] TEST UNBAN sid=%s cleared=%d", sid, cleared);
+	console_print(id, "KTP_AUDIT_TEST: unban sid=%s cleared=%d", sid, cleared);
+	return PLUGIN_HANDLED;
+}
+#endif
 
 queue_timed_ban_removal(const sid[])
 {
