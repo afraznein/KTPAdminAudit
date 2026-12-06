@@ -2,6 +2,24 @@
 
 All notable changes to KTP Admin Audit will be documented in this file.
 
+## [2.11.1] - 2026-12-06
+
+### Added — Tier 2 test hooks for the admin ban path
+
+`KTP_TEST_MODE=1 bash compile.sh` now builds a test build into `compiled/test/` (never staged)
+that reports `2.11.1+test` and adds three rcon commands, ADMIN_RCON:
+`amx_ktp_audit_test_ban <steamid> <minutes>`, `amx_ktp_audit_test_join <steamid>` and
+`amx_ktp_audit_test_unban <steamid>`. Tier 2's fake clients authorize as BOT, which the join
+check skips, so this is how KTPInfrastructure's `test_admin_ban_reconnect.py` bans an id, reads
+the join verdict across a map change and unbans it. The ban runs `.ban`'s table and record half,
+the join reply is `ban_source`, which is what the join check acts on, and the unban runs
+`.unban`'s path, central list refusal included. The reply lines are in the README.
+
+### Changed
+
+`.unban`'s table and record half moved into `lift_admin_ban()`, which the test unban shares. No
+behaviour change in a normal build.
+
 ## [2.11.0] - 2026-12-05
 
 ### Fixed — an empty or non-numeric expiry read as a permanent ban
