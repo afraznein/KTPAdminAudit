@@ -2,6 +2,26 @@
 
 All notable changes to KTP Admin Audit will be documented in this file.
 
+## [2.10.1] - 2026-12-05
+
+### Fixed — the rcon command name ran past the engine's word breaks
+
+The engine's tokenizer (`COM_Parse`) ends a word at `{ } ( ) ' , :` as well as at whitespace,
+and makes each of those a token of its own; the plugin ended the name only at whitespace or a
+quote. So `rcon_password(x` set the password while the plugin logged a command named
+`rcon_password(x`, which is not on the embed list, and posted nothing. `quit(` was worse: the
+engine refused the quit, the plugin posted no "RCON Quit BLOCKED", and the console audit,
+whose rcon marker no longer matched, posted a "Console Server Control: quit" for a shutdown
+that never happened. The name now ends at those characters too, and a command that starts
+with one is named by that character alone, as the engine names it.
+
+### Changed — rcon ban commands post as refused attempts
+
+KTP-ReHLDS refuses `banid`, `removeid`, `addip` and `removeip` outright, but they posted as
+"RCON Command", as if they had run. They now post as "RCON ban command attempt (refused by
+engine)", the way `restart` already does. The description, the log line and which commands
+post are unchanged.
+
 ## [2.10.0] - 2026-12-03
 
 ### Fixed — an in-game `.ban` was only a kick

@@ -1,9 +1,9 @@
-/* KTP Admin Audit v2.10.0
+/* KTP Admin Audit v2.10.1
  * Menu-based admin kick/ban/changemap with full audit logging
  *
  * AUTHOR: Nein_
- * VERSION: 2.10.0
- * DATE: 2026-12-03
+ * VERSION: 2.10.1
+ * DATE: 2026-12-05
  * GITHUB: https://github.com/afraznein/KTPAdminAudit
  *
  * ========== OVERVIEW ==========
@@ -60,6 +60,10 @@
  * authorize/putinserver alongside the central list.
  *
  * ========== CHANGELOG ==========
+ * v2.10.1 (2026-12-05) - The rcon command name ends where the engine's
+ *   tokenizer ends it, at { } ( ) ' , : too, so `quit(` is audited as quit.
+ *   banid/removeid/addip/removeip over rcon post as refused attempts.
+ *
  * v2.10.0 (2026-12-03) - Admin bans are enforced by this plugin at join, the
  *   way the central list already was: the engine refuses banid, so .ban had
  *   been a kick. banid/removeid/writeid calls removed. The central list
@@ -300,7 +304,7 @@ native ktp_drop_client(id, const reason[] = "");
 native ktp_is_match_active();
 
 #define PLUGIN_NAME    "KTP Admin Audit"
-#define PLUGIN_VERSION "2.10.0"
+#define PLUGIN_VERSION "2.10.1"
 #define PLUGIN_AUTHOR  "Nein_"
 
 // Menu action constants
@@ -1640,12 +1644,21 @@ log_failed_attempt(id, const action[])
 // RCON Audit Logging (KTP-ReHLDS hook)
 // ===========================================================================
 
-// The engine's tokenizer ends a token at any byte <= ' ' (tab, newline too), so
-// the name must end there as well or a tab-separated password rides in on it.
+// COM_Parse makes each of these a token of its own, ending the word before it.
+bool:rcon_is_word_break(c)
+{
+	return (c == '{' || c == '}' || c == '(' || c == ')' || c == '^'' || c == ',' || c == ':');
+}
+
+// The engine's tokenizer ends a token at any byte <= ' ' (tab, newline too) and
+// at a word break, so the name must end there as well or a tab-separated
+// password rides in on it, and `quit(` would not read as quit.
 rcon_token_end(const s[])
 {
+	if (rcon_is_word_break(s[0]))
+		return 1;
 	new i = 0;
-	while (s[i] > ' ' && s[i] != '"')
+	while (s[i] > ' ' && s[i] != '"' && !rcon_is_word_break(s[i]))
 		i++;
 	return i;
 }
@@ -1678,6 +1691,13 @@ bool:rcon_is_listed(const name[])
 		|| equali(name, "changelevel") || equali(name, "map")
 		|| equali(name, "exec") || equali(name, "alias")
 		|| equali(name, "sv_password") || equali(name, "rcon_password"));
+}
+
+// KTP-ReHLDS refuses these four outright; only the plugin's join check bans.
+bool:rcon_engine_refuses(const name[])
+{
+	return (equali(name, "banid") || equali(name, "removeid")
+		|| equali(name, "addip") || equali(name, "removeip"));
 }
 
 // Whose arguments may be shown. Never a password setter or alias (its body can
@@ -1743,7 +1763,9 @@ public hook_SV_Rcon(const command[], const from_ip[], bool:is_valid)
 		else
 			formatex(description, charsmax(description),
 				"**Command:** `%s`%s^n**Source IP:** %s", name, args[0] ? " (arguments not shown)" : "", from_ip);
-		ktp_discord_send_embed_audit("<:KTP:1002382703020212245> RCON Command", description, KTP_DISCORD_COLOR_ORANGE);
+		ktp_discord_send_embed_audit(rcon_engine_refuses(name)
+			? "<:KTP:1002382703020212245> RCON ban command attempt (refused by engine)"
+			: "<:KTP:1002382703020212245> RCON Command", description, KTP_DISCORD_COLOR_ORANGE);
 	}
 
 	return HC_CONTINUE;
