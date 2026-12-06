@@ -1,6 +1,6 @@
 # KTP Admin Audit Plugin
 
-**Version:** 2.11.0
+**Version:** 2.11.1
 **Author:** Nein_
 **Date:** December 2026
 
@@ -244,6 +244,18 @@ wsl bash -c "cd '/mnt/n/Nein_/KTP Git Projects/KTPAdminAudit' && bash compile.sh
 ```
 
 Uses WSL with KTPAMXX compiler. Output is staged to `N:\Nein_\KTP Git Projects\KTP DoD Server\serverfiles\dod\addons\ktpamx\plugins\`.
+
+`KTP_TEST_MODE=1 bash compile.sh` builds the Tier 2 test build into `compiled/test/` and never stages it.
+It reports `<version>+test` and adds three rcon commands (ADMIN_RCON) for an id with no player behind it,
+because Tier 2's fake clients authorize as BOT and the join check skips bots:
+
+| Command | Reply |
+|---|---|
+| `amx_ktp_audit_test_ban <steamid> <minutes>` (0 = permanent) | `KTP_AUDIT_TEST: ban sid=<sid> recorded=<0\|1>` |
+| `amx_ktp_audit_test_join <steamid>` | `KTP_AUDIT_TEST: join sid=<sid> source=<none\|admin\|central>` |
+| `amx_ktp_audit_test_unban <steamid>` | `KTP_AUDIT_TEST: unban sid=<sid> cleared=<0\|1>` |
+
+The ban and unban write the real record file (`ktp_timed_bans.ini`). Never stage a test build on a fleet instance.
 
 ## Changelog
 
