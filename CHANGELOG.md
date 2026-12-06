@@ -2,6 +2,45 @@
 
 All notable changes to KTP Admin Audit will be documented in this file.
 
+## [2.11.0] - 2026-12-05
+
+### Fixed — an empty or non-numeric expiry read as a permanent ban
+
+A central-list row's expiry went through `str_to_num` unchecked, so `id||reason` and
+`id|abc|reason` both read as 0, which is permanent, and a negative value was banned
+permanently without counting as applied. The expiry must now be all digits (the admin-ban
+reader already required that). A row that fails is malformed, which leaves the list short of
+its declared count, so the list is refused whole and the previous one kept.
+
+### Changed — a refused list and its bad rows are logged once, not every minute
+
+The poll re-reads the same file every minute, and the `AC_BANLIST_INCOMPLETE`/`CAPPED` line
+and every `AC_BANLIST_MALFORMED` line were written on each read, so one bad row meant two log
+lines a minute per instance for as long as it stayed. The refusal line is now written with the
+embed, once per distinct refused file, and carries the generation and the malformed count; bad
+rows are logged the first time a generation is read. A row with no `|` is now logged too.
+
+### Added — a central list file that disappears is reported
+
+A missing list file was silent, which is right before the list is first distributed, but the
+distributor syncs deletions, so a removed source removes the file from every instance, and each
+then kept its last list with nothing said. Once a list has been applied this process, a missing
+file now logs `AC_BANLIST_MISSING` and posts one "Central Ban List MISSING" embed, red, naming
+the kept generation and entry count; it posts again only after the file has come back and gone
+again. The previous list is still kept, as before.
+
+### Changed — both ban tables hold 1024 entries
+
+`MAX_AC_BANS` and `MAX_TIMED_BANS` go from 256 to 1024. The 257th live central ban made every
+instance refuse the whole list (and post a refusal embed each), freezing new bans and
+revocations fleet-wide; the admin-ban table turned the 257th live ban into a kick. The arrays
+are static, so the cost is memory, not time, except that a generation change compares the old
+and new lists pairwise.
+
+### Removed
+
+`refresh_ac_ban_list` lost its `force` parameter; no caller ever passed `true`.
+
 ## [2.10.1] - 2026-12-05
 
 ### Fixed — the rcon command name ran past the engine's word breaks

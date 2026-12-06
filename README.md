@@ -1,6 +1,6 @@
 # KTP Admin Audit Plugin
 
-**Version:** 2.10.1
+**Version:** 2.11.0
 **Author:** Nein_
 **Date:** December 2026
 
@@ -20,7 +20,7 @@ Designed to work with KTP ReHLDS where kick/ban console commands are blocked at 
 - **Ban Duration Selection** - 1 hour, 1 day, 1 week, or permanent
 - **Optional Reason** - `.kick <reason>` / `.ban <reason>` carries the text to the log, the embed and the drop message (v2.8.0+)
 - **Admin Bans Enforced at Join** - KTP-ReHLDS refuses `banid`, so the plugin enforces every `.ban` itself: the player is dropped at connect until the ban expires or is lifted with `.unban <steamid>`; bans survive restarts via `ktp_timed_bans.ini` (v2.10.0+; before that an in-game ban was only a kick)
-- **Central Ban List** - Enforces `ktp_ac_bans.ini` from the AC API at join (v2.7.20+); drops a listed player who is already connected and refuses an in-game `.unban` of a central ban (v2.8.0+). Admin bans are a separate table, so a central entry expiring or being revoked never lifts one (v2.10.0+). Accepted changes are console log only (the AC API audits them); a list this server refuses as incomplete or capped posts one embed (v2.9.0+)
+- **Central Ban List** - Enforces `ktp_ac_bans.ini` from the AC API at join (v2.7.20+); drops a listed player who is already connected and refuses an in-game `.unban` of a central ban (v2.8.0+). Admin bans are a separate table, so a central entry expiring or being revoked never lifts one (v2.10.0+). Accepted changes are console log only (the AC API audits them); a list this server refuses as incomplete or capped posts one embed (v2.9.0+). A row whose expiry is empty or not all digits is malformed, not a permanent ban, so the list holding it is refused (v2.11.0+)
 - **Discord Audit Logging** - Real-time notifications to all configured audit channels
 - **RCON Audit Logging** - Every successful RCON command is logged by **name** with its source IP, never its arguments (v2.8.0+). The name ends where the engine's tokenizer ends it: at whitespace, a quote, or any of `{ } ( ) ' , :` (v2.10.1+). With `sv_rcon_condebug 0` this is the only RCON record. A short list (ban/IP filters, map changes, `exec`, `alias`, password changes, quit/restart attempts) also posts an embed. Failed RCON auth attempts are batched into per-minute Discord summaries (ReHLDS .928+; working again from v2.8.0, a task-ID clash had stopped them)
 - **Console Shutdown Audit** - `quit`/`exit`/`restart`/`_restart` from the command buffer (host console, LinuxGSM's tmux input, `server_cmd`, exec'd configs) is logged and posted, except inside the nightly restart window (02:55-03:20 server local time), where it is logged only (v2.8.0+)
@@ -132,10 +132,10 @@ KTP-ReHLDS refuses the `banid` and `removeid` console commands (since 3.19.0.895
   ```
   `unban_epoch` is a Unix timestamp (`get_systime()` + duration), or 0 for a permanent ban. The names are informational only.
 - At `client_authorized` and again at `client_putinserver`, a player whose SteamID has a permanent or unexpired ban is dropped half a second later with `Banned by admin (permanent)` or `Banned by admin (<time> left)`, logged as `ADMIN_BAN_DROPPED`. A timed ban stops matching the moment it expires; no restart is needed.
-- At boot the plugin reads the file once, **drops expired entries** (rewriting the file without them, logged as `TIMED_BAN_EXPIRED`; a file holding more than 256 live bans is left untouched and the extra bans are logged as not enforced), dedups duplicate SteamIDs (latest line wins), skips malformed lines (content logged), and loads the rest (`ADMIN_BAN_LOADED sid=... remaining_min=...` per timed ban). The table lives in plugin globals, which persist across map changes.
+- At boot the plugin reads the file once, **drops expired entries** (rewriting the file without them, logged as `TIMED_BAN_EXPIRED`; a file holding more than 1024 live bans is left untouched and the extra bans are logged as not enforced), dedups duplicate SteamIDs (latest line wins), skips malformed lines (content logged), and loads the rest (`ADMIN_BAN_LOADED sid=... remaining_min=...` per timed ban). The table lives in plugin globals, which persist across map changes.
 - **To lift a ban early: `.unban <steamid>`** removes it from the table at once and from the file on the next frame.
 - Bans are per server: the file is per instance and nothing distributes it. For a fleet-wide ban use the central list (AC admin tools).
-- Only a `STEAM_X:Y:Z` id can be banned. A pending, LAN or bot id is kicked instead, and so is any target when the table already holds 256 live bans; both post an "Admin KICK (...)" embed saying the ban is not enforced.
+- Only a `STEAM_X:Y:Z` id can be banned. A pending, LAN or bot id is kicked instead, and so is any target when the table already holds 1024 live bans; both post an "Admin KICK (...)" embed saying the ban is not enforced.
 - The file is created on the first ban; a missing file is normal.
 
 ### Failed-RCON Audit Batching (ReHLDS .928+)
@@ -199,7 +199,10 @@ Server Restart, Admin Server Shutdown, Console Server Control, RCON Command, RCO
 attempt (refused by engine) (v2.10.1+: `banid`, `removeid`, `addip`, `removeip`, which the engine
 refuses), RCON restart attempt (refused by engine), RCON Quit BLOCKED, RCON Auth Failures, and Central Ban List
 REFUSED (v2.9.0+: this server kept its previous list because the new one was incomplete or
-over the 256-entry cap; one embed per distinct refused file, not one per poll).
+over the entry cap, 1024 from v2.11.0 and 256 before; one embed per distinct refused file, not
+one per poll, and from v2.11.0 one log line too), and Central Ban List MISSING (v2.11.0+: the
+list file disappeared after this process had applied one; posted once until the file returns,
+and the previous list is kept until it does or the server restarts).
 
 **Console log only, no embed:** every RCON command outside the short list, a refused
 `.unban` of a central ban, a held `.restart`/`.quit`, console shutdowns inside the nightly
