@@ -20,7 +20,7 @@ This will:
 - `KTPAdminAudit.sma` - Main plugin source
 - `compile.sh` - WSL compile script
 - `compiled/` - Compiled .amxx output
-- `tests/` - pytest checks of the audit hooks, run by `hook-tests.yml` (`_pawn_sim.py` simulates the Pawn paths under test)
+- `tests/` - pytest checks of the audit hooks, run by `hook-tests.yml` (`_pawn_sim.py` simulates the Pawn paths under test), and of `compile.sh`
 
 ## Purpose
 Menu-based admin system with comprehensive audit logging:
