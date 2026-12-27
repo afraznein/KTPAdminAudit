@@ -8,7 +8,8 @@ All notable changes to KTP Admin Audit will be documented in this file.
 
 `.changemap` now refuses an id with an active ban, from this server's own record or the central
 list, with a chat line saying so. The check runs when the menu opens and again when a map is
-picked, the way the match check does.
+picked, the way the match check does. A countdown already running finishes even if the player who
+started it is then banned.
 
 ### Changed — an unchanged central list costs one line, not the whole file
 
