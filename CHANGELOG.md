@@ -2,6 +2,23 @@
 
 All notable changes to KTP Admin Audit will be documented in this file.
 
+## [2.11.2] - 2026-12-27
+
+### Changed — ban checks also cover map changes
+
+`.changemap` now refuses an id with an active ban, from this server's own record or the central
+list, with a chat line saying so. The check runs when the menu opens and again when a map is
+picked, the way the match check does.
+
+### Changed — an unchanged central list costs one line, not the whole file
+
+The 60 s poll read and shape-checked every row before comparing the generation. It now stops at the
+header while the generation is the one already applied. Each map start still reads the whole file, so
+a damaged copy of the current list is reported once per file as before, at the next map rather than
+within a minute. A new list is compared with the previous one by hash instead of pairwise, which at
+1024 entries each was about a million string compares in one frame. The `added` / `removed` /
+`expired` counts are unchanged.
+
 ## [2.11.1] - 2026-12-06
 
 ### Added — Tier 2 test hooks for the admin ban path

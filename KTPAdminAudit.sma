@@ -1,9 +1,9 @@
-/* KTP Admin Audit v2.11.1
+/* KTP Admin Audit v2.11.2
  * Menu-based admin kick/ban/changemap with full audit logging
  *
  * AUTHOR: Nein_
- * VERSION: 2.11.1
- * DATE: 2026-12-06
+ * VERSION: 2.11.2
+ * DATE: 2026-12-27
  * GITHUB: https://github.com/afraznein/KTPAdminAudit
  *
  * ========== OVERVIEW ==========
@@ -60,6 +60,10 @@
  * authorize/putinserver alongside the central list.
  *
  * ========== CHANGELOG ==========
+ * v2.11.2 (2026-12-27) - Ban checks also cover .changemap, when the menu opens
+ *   and when a map is picked. The central list poll stops at the header while
+ *   the generation is the applied one, and a new list is compared by hash.
+ *
  * v2.11.1 (2026-12-06) - A KTP_TEST_MODE build (KTP_TEST_MODE=1 bash compile.sh)
  *   adds amx_ktp_audit_test_ban / _join / _unban, so Tier 2 can ban an id,
  *   read the join verdict and unban it without a client. .unban's table and
@@ -315,9 +319,9 @@ native ktp_is_match_active();
 
 #define PLUGIN_NAME    "KTP Admin Audit"
 #if defined KTP_TEST_MODE
-#define PLUGIN_VERSION "2.11.1+test"
+#define PLUGIN_VERSION "2.11.2+test"
 #else
-#define PLUGIN_VERSION "2.11.1"
+#define PLUGIN_VERSION "2.11.2"
 #endif
 #define PLUGIN_AUTHOR  "Nein_"
 
@@ -573,9 +577,9 @@ public plugin_cfg()
 
 	// Central ban list: apply on every map (plugin_cfg runs per map in extension
 	// mode) plus a poll, so a distribution push lands within a minute rather than
-	// waiting for the next map. Cheap when unchanged — the generation header short-
-	// circuits before any reconcile work.
-	refresh_ac_ban_list();
+	// waiting for the next map. The poll stops at the header while the generation is
+	// the applied one; once per map the whole file is read, so a damaged copy is reported.
+	refresh_ac_ban_list(true);
 	remove_task(TASK_AC_BAN_POLL);
 	set_task(AC_BANS_POLL_SECONDS, "task_ac_ban_poll", TASK_AC_BAN_POLL, _, _, "b");
 }
@@ -2289,10 +2293,23 @@ load_map_list()
 // Changemap Command
 // ===========================================================================
 
+// A ban applies to .changemap as it does to joining.
+bool:changemap_refused_for_ban(id)
+{
+	new auth[35];
+	get_user_authid(id, auth, charsmax(auth));
+	if (ban_source(auth) == BAN_NONE)
+		return false;
+	client_print(id, print_chat, "[KTP] You are banned from this server and cannot change the map.");
+	return true;
+}
+
 public cmd_changemap(id)
 {
 	// No admin flag required - any player can change map
 	// This encourages map rotation and keeps servers active
+	if (changemap_refused_for_ban(id))
+		return PLUGIN_HANDLED;
 
 	// Block during active matches
 	if (ktp_is_match_active())
@@ -2451,6 +2468,10 @@ execute_changemap(admin_id, const mapName[], const displayName[])
 		client_print(admin_id, print_chat, "[KTP] Cannot change map during an active match.");
 		return;
 	}
+
+	// Checked again for the same reason: a ban can land while the menu is open.
+	if (changemap_refused_for_ban(admin_id))
+		return;
 
 	new adminName[32], adminAuth[35];
 	get_user_name(admin_id, adminName, charsmax(adminName));
@@ -2694,7 +2715,7 @@ parse_ac_end_rows(const line[])
 }
 
 // An expired timed entry stays in the set until the generation changes, but
-// the engine has already let it go, so it no longer counts.
+// it has expired, so it no longer counts.
 bool:ac_is_applied(const sid[])
 {
 	new now = get_systime();
@@ -2796,7 +2817,12 @@ public task_ac_ban_poll()
 	refresh_ac_ban_list();
 }
 
-refresh_ac_ban_list()
+bool:ac_generation_applied(const generation[])
+{
+	return (generation[0] && equal(generation, g_acGeneration));
+}
+
+refresh_ac_ban_list(bool:wholeFile = false)
 {
 	new path[192];
 	get_ac_bans_path(path, charsmax(path));
@@ -2829,7 +2855,18 @@ refresh_ac_ban_list()
 		if (line[0] == ';' || line[0] == '#')
 		{
 			if (!generation[0])
+			{
 				parse_ac_header_generation(line, generation, charsmax(generation));
+				if (!wholeFile && ac_generation_applied(generation))
+				{
+					// A refused list of another generation is gone, so it posts again if it
+					// returns. A damaged copy of this one stays reported.
+					if (contain(g_acRefusalPosted, generation) < 0)
+						g_acRefusalPosted[0] = EOS;
+					fclose(file);
+					return;
+				}
+			}
 			new e = parse_ac_end_rows(line);
 			if (e >= 0)
 				endRows = e;
@@ -2875,36 +2912,43 @@ refresh_ac_ban_list()
 
 	if (!ac_banlist_accepted(generation, count, endRows, capped, malformed))
 		return;
-	if (generation[0] && equal(generation, g_acGeneration))
-		return;   // unchanged; the common path, and it costs one read
+	if (ac_generation_applied(generation))
+		return;
 
 	// Counted against the previous set before it is replaced: an addition gates the
 	// drop sweep below, a removal is only logged.
 	new now = get_systime();
 	new added = 0, removed = 0, skippedExpired = 0;
+
+	// Hashed: comparing the two sets pairwise is a frame hitch once both are long.
+	// First entry wins, as in ac_is_applied.
+	new Trie:previous = TrieCreate();
+	new Trie:listed = TrieCreate();
+	for (new i = 0; i < g_acAppliedCount; i++)
+		if (!TrieKeyExists(previous, g_acApplied[i]))
+			TrieSetCell(previous, g_acApplied[i], g_acAppliedEpoch[i]);
+
 	for (new i = 0; i < count; i++)
 	{
 		if (epochs[i] > 0 && epochs[i] <= now)
+		{
 			skippedExpired++;
-		else if (!ac_is_applied(sids[i]))
+			continue;
+		}
+		TrieSetCell(listed, sids[i], 1);
+		new was = 0;
+		if (!TrieGetCell(previous, sids[i], was) || (was != 0 && was <= now))
 			added++;
 	}
 	for (new i = 0; i < g_acAppliedCount; i++)
 	{
 		if (g_acAppliedEpoch[i] != 0 && g_acAppliedEpoch[i] <= now)
 			continue;
-		new bool:stillListed = false;
-		for (new j = 0; j < count; j++)
-		{
-			if (equal(g_acApplied[i], sids[j]) && (epochs[j] == 0 || epochs[j] > now))
-			{
-				stillListed = true;
-				break;
-			}
-		}
-		if (!stillListed)
+		if (!TrieKeyExists(listed, g_acApplied[i]))
 			removed++;
 	}
+	TrieDestroy(previous);
+	TrieDestroy(listed);
 
 	// An entry is an absolute unban instant: one already past is left out, and one
 	// that passes later stops counting in ac_is_applied.
