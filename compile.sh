@@ -13,6 +13,8 @@ set -e
 # never on the exit code.
 _ktp_build_exit() {
     local rc=$?
+    # Private per-run dir: with a fixed path, two builds at once wipe each other's tree.
+    if [ -n "${TEMP_BUILD:-}" ]; then rm -rf "$TEMP_BUILD"; fi
     if [ "$rc" -ne 0 ]; then
         echo ""
         echo "========================================"
@@ -71,9 +73,6 @@ if [ "$TEST_MODE" = "1" ]; then
     STAGE_DIR="(staging disabled for a KTP_TEST_MODE build)"
 fi
 
-
-TEMP_BUILD="/tmp/ktpbuild"
-
 # ============================================
 # Validation
 # ============================================
@@ -107,10 +106,7 @@ echo "       Compiler: $KTPAMXX_BUILD/amxxpc"
 echo "       Includes: $KTPAMXX_INCLUDES"
 echo
 
-# Create temp build directory — wipe first so re-runs don't accumulate
-# nested include/ dirs from `cp -r src dst` semantics.
-rm -rf "$TEMP_BUILD"
-mkdir -p "$TEMP_BUILD"
+TEMP_BUILD="$(mktemp -d "${TMPDIR:-/tmp}/ktpbuild-KTPAdminAudit.XXXXXX")"
 
 # Copy compiler and libraries
 cp "$KTPAMXX_BUILD/amxxpc" "$TEMP_BUILD/"

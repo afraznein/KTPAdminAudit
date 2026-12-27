@@ -193,7 +193,7 @@ Target: TargetName (STEAM_0:1:87654321)
 Duration: 1 day
 ```
 
-Audit embed types: Admin KICK, Admin KICK (invalid SteamID), Admin BAN, Admin UNBAN,
+Audit embed types: Admin KICK, Admin KICK (invalid SteamID), Admin KICK (admin ban table full), Admin BAN, Admin UNBAN,
 Admin Map Change / Player Map Change (by whether the caller holds an admin flag), Admin
 Server Restart, Admin Server Shutdown, Console Server Control, RCON Command, RCON ban command
 attempt (refused by engine) (v2.10.1+: `banid`, `removeid`, `addip`, `removeip`, which the engine
@@ -229,7 +229,7 @@ if anyone will need to know the cause.
 - Confirm admin flags include `c` for kick or `d` for ban
 
 ### Kick executes but player stays connected
-- Ensure `ktpamx_i386.so` has the `ktp_drop_client` native (KTP AMX 2.5+)
+- Ensure `ktpamx_i386.so` has the `ktp_drop_client` native (KTP AMX 2.6+)
 - Restart server to load new module
 
 ### Discord messages not sending

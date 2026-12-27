@@ -48,17 +48,16 @@ with a production incident or a reviewer-caught near-miss.
   that terminates or restarts the server needs the same gap, and no new work
   may be queued behind the post.
 - **"Banned" is not one global state.** Each ban plane in the stack is enforced
-  by whatever component owns that plane; the only thing enforced at game-server
-  connect is what reaches the distributed ban file this plugin applies. When
-  reasoning about whether someone can play, ask which plane the entry is in —
-  never treat a ban recorded elsewhere as a connect-time block.
+  by whatever component owns that plane. Two things are enforced at game-server
+  connect, both by this plugin: the distributed central ban file and this server's
+  own admin ban record. A ban recorded anywhere else is not a connect-time block. When
+  reasoning about whether someone can play, ask which plane the entry is in.
 
 ## The menu/async TOCTOU rule (most important rule in this file)
 Every admin menu here (`show_menu(..., -1, ...)`) uses an **unbounded timeout**
 — it never expires on its own, so any state checked at menu-open time can go
 stale for an arbitrarily long window before the player/admin acts on it. This
-plugin has already been bitten by this shape twice and fixed it twice for
-kick/ban but not (yet) for `.changemap`:
+plugin has been bitten by this shape more than once:
 - **Fixed pattern (mirror this):** `execute_kick`/`execute_ban` re-check the
   acting admin's `ADMIN_KICK`/`ADMIN_BAN` flag and the target's
   `ADMIN_IMMUNITY` at execute time, and re-validate the target's SteamID
@@ -92,7 +91,7 @@ shape-validated first — the command buffer splits on `;`, so a loose check
 (e.g. accepting any string that merely "looks like" a SteamID) lets a
 lower-privilege admin smuggle a higher-privilege command past the flag gate
 and the audit trail. This is why `.unban <steamid>` strictly validates
-`STEAM_X:Y:Z` shape before it touches `server_cmd`.
+`STEAM_X:Y:Z` shape before it is used as a record key.
 
 ## Discord batching
 The relay has **no rate limiting or queue of its own** — a failure storm can
