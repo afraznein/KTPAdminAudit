@@ -354,10 +354,10 @@ def test_refresh_posts_only_through_the_refusal_path():
     # compare, and nothing in the refresh posts (other than through the refusal
     # and missing-file helpers) or reaches the engine.
     code = SOURCE.read_text(encoding="utf-8")
-    start = code.index("\nrefresh_ac_ban_list()")
+    start = code.index("\nrefresh_ac_ban_list(")
     body = code[start:code.index("\nban_source(", start)]
     assert "ktp_discord" not in body and "server_cmd" not in body
-    assert body.index("if (!ac_banlist_accepted(") < body.index("equal(generation, g_acGeneration)")
+    assert body.index("if (!ac_banlist_accepted(") < body.rindex("ac_generation_applied(generation)")
 
 
 # ---- bans are enforced by the plugin at join (the engine refuses banid) ----
@@ -783,6 +783,133 @@ def test_a_list_that_returns_and_vanishes_again_is_reported_again(bans):
     del bans.files[AC_FILE]
     bans.call("refresh_ac_ban_list", [])
     assert len(_missing(bans)) == 2
+
+
+# ---- the poll reads one line while the generation is the applied one ----
+
+def _read_to(sim):
+    """How far into the list file the last refresh read."""
+    return sim._handles[-1][1]
+
+
+def test_an_unchanged_list_is_read_only_to_its_header(bans):
+    central_list(bans, "3000010", [(TARGET_SID, 0), (OTHER_SID, 0)])
+    size = len(bans.files[AC_FILE])
+    assert _read_to(bans) == size                  # control: a new list is read whole
+    bans.call("refresh_ac_ban_list", [])
+    assert _read_to(bans) == bans.files[AC_FILE].index("\n") + 1
+    bans.call("refresh_ac_ban_list", [True])       # what each map start does
+    assert _read_to(bans) == size
+
+
+def test_a_damaged_copy_of_the_applied_list_is_reported_once_by_map_starts(bans):
+    central_list(bans, "3000011", [(TARGET_SID, 0), (OTHER_SID, 0)])
+    bans.files[AC_FILE] = bans.files[AC_FILE].split("; END")[0]
+    for _ in range(3):
+        bans.call("refresh_ac_ban_list", [True])
+        bans.call("refresh_ac_ban_list", [])
+    assert sum("REFUSED" in t for t, _ in bans.embeds) == 1
+    assert join(bans, TARGET, TARGET_SID) == ["Banned (KTP central ban list)"]
+
+
+def test_a_refused_list_posts_again_after_the_applied_one_returns(bans):
+    good = [(TARGET_SID, 0), (OTHER_SID, 0)]
+    for _ in range(2):
+        central_list(bans, "3000012", good)
+        bans.files[AC_FILE] = "; version=1 generation=3000013 rows=1 rendered_utc=x\n"
+        bans.call("refresh_ac_ban_list", [])
+    assert sum("REFUSED" in t for t, _ in bans.embeds) == 2
+
+
+def _counts(sim):
+    line = [entry for entry in sim.logs if "AC_BANLIST_APPLIED" in entry][-1]
+    return {k: int(v) for k, v in re.findall(r"(active|added|removed|expired)=(\d+)", line)}
+
+
+def test_a_new_list_is_counted_against_the_previous_one(bans):
+    now = bans.systime
+    central_list(bans, "3000020", [("STEAM_0:0:1", 0), ("STEAM_0:0:2", now + 60), ("STEAM_0:0:3", 0)])
+    assert _counts(bans) == {"active": 3, "added": 3, "removed": 0, "expired": 0}
+    bans.systime = now + 61     # :2 has lapsed, so listing it again is an addition
+    central_list(bans, "3000021", [("STEAM_0:0:1", 0), ("STEAM_0:0:2", 0), ("STEAM_0:0:4", 0),
+                                   ("STEAM_0:0:5", now)])
+    assert _counts(bans) == {"active": 3, "added": 2, "removed": 1, "expired": 1}
+    assert bans.tries == [None] * len(bans.tries)   # every handle is released
+
+
+def test_a_long_list_is_not_compared_pairwise(bans):
+    rows = [(f"STEAM_0:0:{40000 + i}", 0) for i in range(200)]
+    central_list(bans, "3000030", rows)
+    calls = {"equal": 0}
+    native = bans.native
+
+    def counting(name, args, out):
+        calls["equal"] += name == "equal"
+        return native(name, args, out)
+    bans.native = counting
+    bans.files[AC_FILE] = bans.files[AC_FILE].replace("3000030", "3000031")
+    bans.call("refresh_ac_ban_list", [])
+    assert _counts(bans) == {"active": 200, "added": 0, "removed": 0, "expired": 0}
+    assert calls["equal"] < 2 * len(rows)
+
+
+# ---- .changemap ----
+
+@pytest.fixture
+def maps(bans):
+    """Map changes recorded instead of drawn: the menu and countdown are stand-ins."""
+    bans.g["g_mapCount"] = 1
+    bans.g["g_mapList"][0], bans.g["g_mapNames"][0] = "dod_flash", "Flash"
+    bans.shown, bans.countdowns = [], []
+    native = bans.native
+
+    def record(name, args, out):
+        if name == "show_map_menu":
+            bans.shown.append(args[0])
+            return 0
+        if name == "start_changelevel_countdown":
+            bans.countdowns.append(bans.g["g_pendingChangeMap"])
+            return 0
+        return native(name, args, out)
+    bans.as_native |= {"show_map_menu", "start_changelevel_countdown"}
+    bans.native = record
+    return bans
+
+
+def record_ban(sim, source, sid):
+    if source == "central":
+        central_list(sim, "5000001", [(sid, 0)])
+    else:
+        sim.call("game_ban_track", [sid, 0])
+
+
+@pytest.mark.parametrize("source", ["central", "admin"])
+def test_changemap_menu_is_refused_for_a_banned_id(maps, source):
+    record_ban(maps, source, TARGET_SID)
+    maps.call("cmd_changemap", [TARGET])
+    assert maps.shown == [] and "banned" in maps.chat[-1]
+    maps.call("cmd_changemap", [OTHER])       # control: anyone else gets the menu
+    assert maps.shown == [OTHER]
+
+
+@pytest.mark.parametrize("source", ["central", "admin"])
+def test_a_ban_that_lands_while_the_menu_is_open_stops_the_change(maps, source):
+    maps.call("cmd_changemap", [TARGET])
+    assert maps.shown == [TARGET]
+    record_ban(maps, source, TARGET_SID)
+    embeds = len(maps.embeds)
+    maps.call("menu_map_handler", [TARGET, 0])
+    assert maps.countdowns == [] and not maps.g["g_changeMapInProgress"]
+    assert len(maps.embeds) == embeds and "banned" in maps.chat[-1]
+    maps.call("menu_map_handler", [OTHER, 0])  # control: anyone else changes the map
+    assert maps.countdowns == ["dod_flash"]
+
+
+def test_changemap_works_again_once_the_ban_is_lifted(maps):
+    record_ban(maps, "admin", TARGET_SID)
+    unban(maps, TARGET_SID)
+    maps.call("cmd_changemap", [TARGET])
+    assert maps.shown == [TARGET]
 
 
 def test_no_list_yet_is_silent(bans):

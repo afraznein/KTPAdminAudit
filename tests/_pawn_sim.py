@@ -19,7 +19,7 @@ INCLUDE_CONSTANTS = {
     "HC_CONTINUE": 1, "HC_SUPERCEDE": 4, "EOS": 0,
     "PLUGIN_CONTINUE": 0, "PLUGIN_HANDLED": 1,
     "KTP_DISCORD_COLOR_ORANGE": 0xFF8800, "KTP_DISCORD_COLOR_RED": 0xFF0000,
-    "print_chat": 3, "ADMIN_RCON": 1 << 11,
+    "print_chat": 3, "ADMIN_RCON": 1 << 11, "ADMIN_USER": 1 << 25,
     "ADMIN_IMMUNITY": 1 << 0, "ADMIN_KICK": 1 << 2, "ADMIN_BAN": 1 << 3,
     "_": 0, "MAX_PLAYERS": 32,
 }
@@ -107,6 +107,8 @@ class Source:
         for m in re.finditer(r"^#define (\w+)\s+(-?[\d.]+)\b", self.code, re.M):
             v = m.group(2)
             self.defines[m.group(1)] = float(v) if "." in v else int(v)
+        for m in re.finditer(r"^const (?:Float:)?(\w+)\s*=\s*([\d.]+);", self.code, re.M):
+            self.defines[m.group(1)] = float(m.group(2)) if "." in m.group(2) else int(m.group(2))
         for m in re.finditer(r'^#define (\w+)\s+"([^"]*)"', self.code, re.M):
             self.defines[m.group(1)] = _unescape(m.group(2))
         self.globals = {}
@@ -416,6 +418,7 @@ class Sim:
         self.tasks: dict[int, str] = {}
         self.files: dict[str, str] = {}
         self._handles: list[list] = []
+        self.tries: list[dict | None] = []
         self._funcs = {}
         self.as_native: set[str] = set()   # plugin functions a test replaces
 
@@ -478,6 +481,26 @@ class Sim:
             self.drops.append((int(args[0]), str(args[1])))
             self.player(args[0])["connected"] = False
             return 1
+        if name == "TrieCreate":
+            self.tries.append({})
+            return len(self.tries)
+        if name == "TrieSetCell":
+            self.tries[int(args[0]) - 1][str(args[1])] = args[2]
+            return 1
+        if name == "TrieKeyExists":
+            return str(args[1]) in self.tries[int(args[0]) - 1]
+        if name == "TrieGetCell":
+            trie = self.tries[int(args[0]) - 1]
+            if str(args[1]) not in trie:
+                return False
+            out(2, trie[str(args[1])])
+            return True
+        if name == "TrieDestroy":
+            self.tries[int(args[0]) - 1] = None    # a use after this raises
+            return 1
+        if name == "get_mapname":
+            out(0, "dod_anzio")
+            return 0
         if name == "isdigit":
             return 48 <= int(args[0]) <= 57
         if name == "get_systime":

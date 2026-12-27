@@ -1,6 +1,6 @@
 # KTP Admin Audit Plugin
 
-**Version:** 2.11.1
+**Version:** 2.11.2
 **Author:** Nein_
 **Date:** December 2026
 
@@ -25,7 +25,7 @@ Designed to work with KTP ReHLDS where kick/ban console commands are blocked at 
 - **RCON Audit Logging** - Every successful RCON command is logged by **name** with its source IP, never its arguments (v2.8.0+). The name ends where the engine's tokenizer ends it: at whitespace, a quote, or any of `{ } ( ) ' , :` (v2.10.1+). With `sv_rcon_condebug 0` this is the only RCON record. A short list (ban/IP filters, map changes, `exec`, `alias`, password changes, quit/restart attempts) also posts an embed. Failed RCON auth attempts are batched into per-minute Discord summaries (ReHLDS .928+; working again from v2.8.0, a task-ID clash had stopped them)
 - **Console Shutdown Audit** - `quit`/`exit`/`restart`/`_restart` from the command buffer (host console, LinuxGSM's tmux input, `server_cmd`, exec'd configs) is logged and posted, except inside the nightly restart window (02:55-03:20 server local time), where it is logged only (v2.8.0+)
 - **Admin Server Commands** - `.restart` / `.quit` with ADMIN_RCON flag (v2.3.0+); during a live match they need `.restart confirm` / `.quit confirm` within 10 seconds (v2.8.0+)
-- **Match Protection** - `.changemap` blocked during active matches (requires KTPMatchHandler)
+- **Match Protection** - `.changemap` blocked during active matches (requires KTPMatchHandler) and for a banned id (v2.11.2+)
 - **HLTV Kick Support** - HLTV proxies appear in kick menu (v2.3.0+)
 - **Changelevel Countdown** - 5-second HUD countdown before map changes (v2.6.0+)
 - **ReHLDS Integration** - Uses `ktp_drop_client` native to bypass blocked kick command
@@ -65,7 +65,7 @@ Designed to work with KTP ReHLDS where kick/ban console commands are blocked at 
 | `.kick [reason]` or `/kick` | ADMIN_KICK (c) | Open kick menu; the optional reason is logged, posted and shown to the player |
 | `.ban [reason]` or `/ban` | ADMIN_BAN (d) | Open ban menu; optional reason as for kick |
 | `.unban <steamid>` or `/unban` | ADMIN_BAN (d) | Lift an admin ban on this server: clears it from the ban table and `ktp_timed_bans.ini`. Refused for an id on the central KTP ban list |
-| `.changemap` or `/changemap` | All players | Open map selection menu (blocked during matches) |
+| `.changemap` or `/changemap` | All players | Open map selection menu (blocked during matches and for banned ids) |
 | `.restart` or `/restart` | ADMIN_RCON (l) | Restart server (during a live match: `.restart confirm` within 10 s) |
 | `.quit` or `/quit` | ADMIN_RCON (l) | Shutdown server (during a live match: `.quit confirm` within 10 s) |
 | `ktp_kick` | ADMIN_KICK (c) | Console command for kick menu |
