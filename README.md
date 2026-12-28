@@ -1,6 +1,6 @@
 # KTP Admin Audit Plugin
 
-**Version:** 2.11.2
+**Version:** 2.11.3
 **Author:** Nein_
 **Date:** December 2026
 
@@ -176,7 +176,8 @@ KTP ReHLDS blocks the `kick` console command to prevent remote/untraceable kicks
 ## Discord Notification Format
 
 Audit alerts are Discord embeds: the title carries the KTP emoji and the description
-uses markdown. The two samples below are illustrative, not literal.
+uses markdown. Player and admin names are markdown-escaped (v2.11.3+). The two samples below
+are illustrative, not literal.
 
 **Kick:**
 ```

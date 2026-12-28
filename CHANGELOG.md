@@ -2,6 +2,14 @@
 
 All notable changes to KTP Admin Audit will be documented in this file.
 
+## [2.11.3] - 2026-12-28
+
+### Changed — names are markdown-escaped in Discord embeds
+
+Characters such as `*`, `` ` `` and `[` in a player or admin name could change the layout of an audit
+embed or render as a link. The kick, ban, unban, map change, restart and shutdown embeds now escape
+them, as KTPFileChecker does. Chat and the log keep the name as typed.
+
 ## [2.11.2] - 2026-12-27
 
 ### Changed — ban checks also cover map changes
