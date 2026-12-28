@@ -1,9 +1,9 @@
-/* KTP Admin Audit v2.11.2
+/* KTP Admin Audit v2.11.3
  * Menu-based admin kick/ban/changemap with full audit logging
  *
  * AUTHOR: Nein_
- * VERSION: 2.11.2
- * DATE: 2026-12-27
+ * VERSION: 2.11.3
+ * DATE: 2026-12-28
  * GITHUB: https://github.com/afraznein/KTPAdminAudit
  *
  * ========== OVERVIEW ==========
@@ -60,6 +60,9 @@
  * authorize/putinserver alongside the central list.
  *
  * ========== CHANGELOG ==========
+ * v2.11.3 (2026-12-28) - Player and admin names are markdown-escaped in every
+ *   Discord embed. Chat and the log keep the name as typed.
+ *
  * v2.11.2 (2026-12-27) - Ban checks also cover .changemap, when the menu opens
  *   and when a map is picked. The central list poll stops at the header while
  *   the generation is the applied one, and a new list is compared by hash.
@@ -319,9 +322,9 @@ native ktp_is_match_active();
 
 #define PLUGIN_NAME    "KTP Admin Audit"
 #if defined KTP_TEST_MODE
-#define PLUGIN_VERSION "2.11.2+test"
+#define PLUGIN_VERSION "2.11.3+test"
 #else
-#define PLUGIN_VERSION "2.11.2"
+#define PLUGIN_VERSION "2.11.3"
 #endif
 #define PLUGIN_AUTHOR  "Nein_"
 
@@ -408,6 +411,9 @@ new Float:g_confirmTime[33];
 
 // Reason text for .kick/.ban, captured when the menu opens.
 #define MAX_REASON_LEN 63
+// A 31-character name with a backslash before every character.
+#define ESCAPED_NAME_LEN 64
+#define MARKDOWN_CHARS "\*_~`|[]()<>#"
 new g_menuReason[33][MAX_REASON_LEN + 1];
 
 // Admin ban records. The engine refuses banid, so this file and the table
@@ -839,10 +845,11 @@ public cmd_unban(id)
 		client_print(id, print_chat, "[KTP] %s had no active admin ban here; any stale record is cleared.", args);
 	log_amx("[KTP] UNBAN target=%s admin='%s' admin_steamid=%s had_ban=%d", args, adminName, adminAuth, hadBan);
 
-	new description[256];
+	new description[320], adminEsc[ESCAPED_NAME_LEN];
+	escape_markdown(adminName, adminEsc, charsmax(adminEsc));
 	formatex(description, charsmax(description),
 		"**Admin:** %s (`%s`)^n**Target:** `%s`^n**Action:** %s",
-		adminName, adminAuth, args,
+		adminEsc, adminAuth, args,
 		hadBan ? "admin ban lifted on this server" : "no active admin ban on this server; record cleared");
 	ktp_discord_send_embed_audit("<:KTP:1002382703020212245> Admin UNBAN", description, KTP_DISCORD_COLOR_ORANGE);
 
@@ -1331,10 +1338,12 @@ execute_kick(admin_id, target_id)
 		targetName, targetAuth, targetIP, reason);
 
 	// Send to Discord audit channels
-	new description[384];
+	new description[448], adminEsc[ESCAPED_NAME_LEN], targetEsc[ESCAPED_NAME_LEN];
+	escape_markdown(adminName, adminEsc, charsmax(adminEsc));
+	escape_markdown(targetName, targetEsc, charsmax(targetEsc));
 	formatex(description, charsmax(description),
 		"**Admin:** %s (`%s`)^n**Target:** %s (`%s`)%s%s",
-		adminName, adminAuth, targetName, targetAuth,
+		adminEsc, adminAuth, targetEsc, targetAuth,
 		reason[0] ? "^n**Reason:** " : "", reason);
 	ktp_discord_send_embed_audit("<:KTP:1002382703020212245> Admin KICK", description, KTP_DISCORD_COLOR_ORANGE);
 
@@ -1415,6 +1424,10 @@ execute_ban(admin_id, target_id, duration)
 	new epoch = duration > 0 ? get_systime() + duration * 60 : 0;
 	new bool:tableFull = (!invalidSteamId && !game_ban_track(targetAuth, epoch));
 
+	new adminEsc[ESCAPED_NAME_LEN], targetEsc[ESCAPED_NAME_LEN];
+	escape_markdown(adminName, adminEsc, charsmax(adminEsc));
+	escape_markdown(targetName, targetEsc, charsmax(targetEsc));
+
 	if (invalidSteamId || tableFull)
 	{
 		new why[48];
@@ -1423,10 +1436,10 @@ execute_ban(admin_id, target_id, duration)
 			why, adminName, adminAuth, adminIP,
 			targetName, targetAuth, targetIP, reason);
 
-		new description[384], title[96];
+		new description[448], title[96];
 		formatex(description, charsmax(description),
 			"**Admin:** %s (`%s`)^n**Target:** %s (`%s`)%s%s^n**Note:** %s — kick only, ban not enforced",
-			adminName, adminAuth, targetName, targetAuth,
+			adminEsc, adminAuth, targetEsc, targetAuth,
 			reason[0] ? "^n**Reason:** " : "", reason, why);
 		formatex(title, charsmax(title), "<:KTP:1002382703020212245> Admin KICK (%s)", why);
 		ktp_discord_send_embed_audit(title, description, KTP_DISCORD_COLOR_ORANGE);
@@ -1442,11 +1455,11 @@ execute_ban(admin_id, target_id, duration)
 			targetName, targetAuth, targetIP,
 			durationStr, reason);
 
-		new description[448], server[64];
+		new description[512], server[64];
 		get_cvar_string("hostname", server, charsmax(server));
 		formatex(description, charsmax(description),
 			"**Admin:** %s (`%s`)^n**Target:** %s (`%s`)^n**Duration:** %s%s%s^n**Scope:** this server only (%s)",
-			adminName, adminAuth, targetName, targetAuth, durationStr,
+			adminEsc, adminAuth, targetEsc, targetAuth, durationStr,
 			reason[0] ? "^n**Reason:** " : "", reason, server);
 		ktp_discord_send_embed_audit("<:KTP:1002382703020212245> Admin BAN", description, KTP_DISCORD_COLOR_RED);
 
@@ -1745,6 +1758,37 @@ load_admin_bans()
 
 	if (timed || permanent || expired || malformed)
 		log_amx("[KTP] Admin bans loaded: %d timed, %d permanent, %d expired, %d malformed", timed, permanent, expired, malformed);
+}
+
+// Discord renders markdown in an embed, so a name could carry a masked link or break the fields after it.
+// Same helper as KTPFileChecker and KTPCvarChecker; keep the three alike.
+bool:contain_char(const set[], c)
+{
+	for (new i = 0; set[i] != EOS; i++)
+	{
+		if (set[i] == c)
+			return true;
+	}
+	return false;
+}
+
+escape_markdown(const input[], output[], maxlen)
+{
+	new pos = 0;
+	for (new i = 0; input[i] != EOS; i++)
+	{
+		if (contain_char(MARKDOWN_CHARS, input[i]))
+		{
+			if (pos + 2 > maxlen)
+				break;
+			output[pos++] = '\';
+		}
+		else if (pos + 1 > maxlen)
+			break;
+		output[pos++] = input[i];
+	}
+	output[pos] = EOS;
+	return pos;
 }
 
 // ===========================================================================
@@ -2117,10 +2161,11 @@ public cmd_restart(id)
 	log_amx("[KTP] RESTART: Admin '%s' <%s> initiated server restart%s", adminName, adminAuth, liveNote);
 
 	// Send to Discord audit channels
-	new description[256];
+	new description[320], adminEsc[ESCAPED_NAME_LEN];
+	escape_markdown(adminName, adminEsc, charsmax(adminEsc));
 	formatex(description, charsmax(description),
 		"**Admin:** %s (`%s`)^n**Action:** Server Restart%s",
-		adminName, adminAuth, liveNote);
+		adminEsc, adminAuth, liveNote);
 	ktp_discord_send_embed_audit("<:KTP:1002382703020212245> Admin Server Restart", description, KTP_DISCORD_COLOR_ORANGE);
 
 	// Notify players
@@ -2172,10 +2217,11 @@ public cmd_quit(id)
 	log_amx("[KTP] QUIT: Admin '%s' <%s> initiated server shutdown%s", adminName, adminAuth, liveNote);
 
 	// Send to Discord audit channels
-	new description[256];
+	new description[320], adminEsc[ESCAPED_NAME_LEN];
+	escape_markdown(adminName, adminEsc, charsmax(adminEsc));
 	formatex(description, charsmax(description),
 		"**Admin:** %s (`%s`)^n**Action:** Server Shutdown%s^n_Server may take up to 60 seconds to restart._",
-		adminName, adminAuth, liveNote);
+		adminEsc, adminAuth, liveNote);
 	ktp_discord_send_embed_audit("<:KTP:1002382703020212245> Admin Server Shutdown", description, KTP_DISCORD_COLOR_RED);
 
 	// Notify players
@@ -2489,10 +2535,11 @@ execute_changemap(admin_id, const mapName[], const displayName[])
 		role, adminName, adminAuth, currentMap, mapName, displayName);
 
 	// Send to Discord audit channels
-	new description[256], title[64];
+	new description[384], title[64], adminEsc[ESCAPED_NAME_LEN];
+	escape_markdown(adminName, adminEsc, charsmax(adminEsc));
 	formatex(description, charsmax(description),
 		"**%s:** %s (`%s`)^n**From:** %s^n**To:** %s (`%s`)",
-		role, adminName, adminAuth, currentMap, displayName, mapName);
+		role, adminEsc, adminAuth, currentMap, displayName, mapName);
 	formatex(title, charsmax(title), "<:KTP:1002382703020212245> %s Map Change", role);
 	ktp_discord_send_embed_audit(title, description, KTP_DISCORD_COLOR_ORANGE);
 

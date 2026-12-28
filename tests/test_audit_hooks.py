@@ -941,3 +941,63 @@ def test_a_257th_admin_ban_holds(bans):
     ban(bans, 0)
     assert bans.embeds[-1][0].endswith("Admin BAN")
     assert join(bans, TARGET, TARGET_SID) == ["Banned by admin (permanent)"]
+
+
+# ---- names are not live markdown in an embed ----
+
+MARKDOWN_NAME = "[rules](http://x.test)*b*_`|>#~"
+ESCAPED_NAME = "\\[rules\\]\\(http://x.test\\)\\*b\\*\\_\\`\\|\\>\\#\\~"
+
+
+def kick(sim):
+    sim.players[ADMIN]["flags"] = sim.g["ADMIN_KICK"]
+    sim.g["g_menuTargetAuth"][ADMIN] = TARGET_SID
+    sim.call("execute_kick", [ADMIN, TARGET])
+
+
+def kick_only_ban(sim):
+    sim.players[TARGET]["auth"] = "STEAM_ID_PENDING"
+    ban(sim, 0)
+
+
+def control(command):
+    def run(sim):
+        sim.players[ADMIN]["flags"] = sim.g["ADMIN_RCON"]
+        sim.call(command, [ADMIN])
+    return run
+
+
+def change_map(sim):
+    sim.call("execute_changemap", [ADMIN, "dod_flash", "Flash"])
+
+
+@pytest.mark.parametrize("act, title, names", [
+    (kick, "Admin KICK", 2),
+    (lambda sim: ban(sim, 0), "Admin BAN", 2),
+    (kick_only_ban, "Admin KICK (invalid SteamID)", 2),
+    (lambda sim: unban(sim, TARGET_SID), "Admin UNBAN", 1),
+    (control("cmd_restart"), "Admin Server Restart", 1),
+    (control("cmd_quit"), "Admin Server Shutdown", 1),
+    (change_map, "Admin Map Change", 1),
+])
+def test_names_are_escaped_in_the_embed_only(maps, act, title, names):
+    for pid in (ADMIN, TARGET):
+        maps.players[pid]["name"] = MARKDOWN_NAME
+    act(maps)
+    posted = [d for t, d in maps.embeds if t.endswith("> " + title)]
+    assert len(posted) == 1
+    assert posted[0].count(ESCAPED_NAME) == names and MARKDOWN_NAME not in posted[0]
+    # The log is not markdown; it keeps the name as typed.
+    assert any(MARKDOWN_NAME in line for line in maps.logs)
+
+
+@pytest.mark.parametrize("name, maxlen, expected", [
+    ("Plain Name 123", 63, "Plain Name 123"),
+    ("*" * 31, 63, "\\*" * 31),
+    ("ab*", 3, "ab"),       # no room for the pair: a lone backslash would escape what follows
+    ("ab*", 4, "ab\\*"),
+])
+def test_escape_fits_the_buffer(sim, name, maxlen, expected):
+    got = {}
+    sim.call("escape_markdown", [name, "", maxlen], [None, lambda v: got.update(v=v), None])
+    assert got["v"] == expected
